@@ -1,6 +1,8 @@
 pub mod device;
+pub mod flow;
 pub mod queue;
 
+pub use flow::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,6 +1,22 @@
 pub mod devices;
+pub mod flows;
+pub mod planner;
 pub mod queue;
+pub mod recording;
 
+pub use flows::{
+    BoxFuture, DeviceDriver, DriverActionAck, DriverError, FlowError, FlowService,
+    MissingInputDetail, ScriptedDeviceDriver, validate_flow_inputs, wait_for_expected_screen,
+};
+pub use planner::{
+    EXPECTED_RETRY_SCORER_VERSION, FEWEST_STEPS_PLANNER_VERSION, FewestStepsPlanner, PlannerError,
+    RoutePlanner, UNIT_HOP_SCORER_VERSION, WEIGHTED_PLANNER_VERSION, WeightedDijkstraPlanner,
+    run_planner_benchmark,
+};
+pub use recording::{
+    RecordingError, RecordingService, compute_next_ewma, compute_screen_fingerprint, match_screen,
+    parse_elements_from_xml,
+};
 use serde_json::{Value, json};
 
 use crate::core::logs::Redactor;
