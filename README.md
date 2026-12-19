@@ -1,176 +1,57 @@
-# autodroid
+# AutoDroid v2
 
-Android automation worker com fila persistente, `CLI`, `API`, adapters por aplicativo e mapper local de UI Android.
+AutoDroid v2 is a Rust backend for Android device automation and cloud fleet management. It exposes all operations through HTTP APIs and does not ship a user-facing CLI.
 
-## Sprint 1
+## Services
 
-A Sprint 1 entrega:
-- `1` Android Worker
-- fila persistente com `SQLite + SQLAlchemy + Alembic`
-- dispatcher serial com prioridade, `run_after`, `cron_expression` e janela de execução
-- `CLI` para jobs e worker
-- `API` com `FastAPI`
-- adapter inicial do LinkedIn com job `linkedin.extract_profile_basic`
-- OCR com `PaddleOCR` apenas como fallback
+- `autodroid-engine`: Local device automation engine. Default bind address: `0.0.0.0:7777`.
+- `autodroid-cloud`: Asodya cloud management backend. Default bind address: `127.0.0.1:8113`.
 
-## Sprint 1.1
-
-A Sprint 1.1 entrega o `UI Mapper` local:
-- persistência local do mapper em SQLite
-- exploração por níveis `light`, `medium` e `deep`
-- fingerprint de telas e mitigação básica de loops
-- guard rails de `dangerous actions` por padrão
-- override explícito para desabilitar o bloqueio de ações perigosas
-- `CLI` e `API` para operações principais do mapper
-- export local estruturado por sessão
-
-## Arquitetura
+## Architecture
 
 ```text
 lib/
-├── core/
+├── core/            # Settings, structured logging, Option 2 JSON envelopes, utilities
 ├── dal/
-│   ├── local/
-│   └── remote/
+│   ├── local/       # Dual-dialect SQLite and PostgreSQL database pool and migrations
+│   └── remote/      # External adapters (optional CouchDB document store)
 ├── domain/
-│   ├── adapters/
-│   ├── models/
-│   └── services/
-└── presentation/
-    ├── api/
-    └── cli/
+│   ├── models/      # Core domain data structures
+│   ├── services/    # Domain services
+│   └── tasks/       # Scheduled background tasks
+├── presentation/
+│   └── api/         # HTTP routes and response schemas
+├── lib.rs
+├── engine_main.rs
+└── cloud_main.rs
 ```
 
-## Requisitos
+## Storage Selection
 
-- Python `3.11+`
-- `adb` disponível no `PATH`
-- Android Worker acessível em `ANDROID_SERIAL`
-- app alvo instalado no Android virtual
+AutoDroid selects storage from environment variables with no separate mode flag:
 
-## Setup local
+- Embedded SQLite: Used automatically when no external database variables are set. Override the file path with `AUTODROID_SQLITE_PATH`.
+- PostgreSQL: Selected when `DATABASE_URL` or all five `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, and `DB_NAME` variables are set.
+- Optional CouchDB: Selected when all four `COUCHDB_URL`, `COUCHDB_USER`, `COUCHDB_PASSWORD`, and `COUCHDB_DATABASE` variables are set.
+- Fail fast: Incomplete or unreachable external database settings stop startup with a clear redacted error and never fall back to SQLite.
+
+## Base Endpoints
+
+Both `autodroid-engine` and `autodroid-cloud` serve:
+
+- `GET /health`: Service liveness status.
+- `GET /ready`: Storage readiness probe (HTTP 200 when reachable, HTTP 503 otherwise).
+- `GET /version`: Package version and ICT (`UTC+07:00`) deployment timestamp without a database query.
+- `GET /logs/stream`: Server-Sent Events stream of structured RFC 3339 log lines.
+
+## Build and Test
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e .[dev]
-autodroid db upgrade
+cargo fmt --check
+nice -n 10 cargo clippy --all-targets --jobs 3 -- -D warnings
+nice -n 10 cargo test --jobs 3
 ```
-
-## Variáveis principais
-
-- `AUTODROID_DATABASE_URL` — padrão `sqlite:///./var/autodroid.db`
-- `AUTODROID_WORKER_NAME` — padrão `main`
-- `AUTODROID_TIMEZONE` — padrão `UTC`
-- `ANDROID_SERIAL` — padrão `127.0.0.1:5555`
-- `LINKEDIN_PACKAGE_NAME` — padrão `com.linkedin.android`
-- `AUTODROID_OUTPUT_DIR` — padrão `output`
-
-## CLI de jobs/worker
-
-Criar job do LinkedIn:
-
-```bash
-autodroid jobs create linkedin.extract_profile_basic linkedin --payload '{"scrolls": 2}'
-```
-
-Executar uma iteração do dispatcher:
-
-```bash
-autodroid worker run --iterations 1
-```
-
-## API base
-
-Subir API local:
-
-```bash
-autodroid serve-api --host 127.0.0.1 --port 8000
-```
-
-Rotas iniciais:
-- `GET /health`
-- `POST /jobs`
-- `GET /jobs`
-- `GET /jobs/{job_id}`
-- `POST /jobs/{job_id}/cancel`
-- `POST /jobs/{job_id}/reprioritize`
-- `GET /workers/main`
-
-## UI Mapper
-
-### Níveis
-
-- `light`
-  - execução em minutos
-  - exploração rasa
-  - poucas transições principais
-- `medium`
-  - execução em horas
-  - exploração moderada com mais ações e scrolls
-- `deep`
-  - exploração extensiva
-  - pode levar muitas horas ou mais, dependendo do app e dos limites
-
-### Segurança
-
-- ações perigosas são puladas por padrão
-- exemplos: `delete`, `logout`, `send`, `post`, `purchase`, `submit`
-- a proteção pode ser desabilitada explicitamente quando necessário
-
-### CLI do mapper
-
-Rodar mapper:
-
-```bash
-autodroid mapper run com.linkedin.android --mode light
-```
-
-Listar sessões:
-
-```bash
-autodroid mapper sessions --as-json
-```
-
-Mostrar sessão:
-
-```bash
-autodroid mapper show 1 --as-json
-```
-
-Exportar sessão:
-
-```bash
-autodroid mapper export 1
-```
-
-### API do mapper
-
-- `POST /mapper/run`
-- `GET /mapper/sessions`
-- `GET /mapper/sessions/{session_id}`
-- `POST /mapper/sessions/{session_id}/export`
-
-### Artefatos locais
-
-O mapper gera dados potencialmente sensíveis e privados. Esses artefatos:
-- ficam apenas localmente
-- não devem subir para o Git
-- podem conter estrutura de telas, textos visíveis e outros dados de navegação
-
-Diretório padrão de export local:
-
-```text
-output/mappers/
-```
-
-## Política da Sprint 1
-
-- toda execução começa de `HOME`
-- o app alvo é sempre encerrado completamente antes de abrir
-- não existe retomada de progresso no meio da task
-- placeholders de resume/contexto ficam preparados apenas para evolução futura
 
 ## Changelog
 
-Configuração de `git-cliff` disponível em `cliff.toml`.
+`git-cliff` configuration is stored in `cliff.toml`.
