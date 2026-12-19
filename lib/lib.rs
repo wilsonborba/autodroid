@@ -16,7 +16,6 @@ use crate::core::settings::{ServiceKind, Settings};
 use crate::dal::remote::CloudClient;
 use crate::dal::{DbPool, RemoteClients};
 use crate::domain::SystemService;
-use crate::domain::models::LocalCloudDisconnectRequest;
 use crate::domain::services::LocalCloudService;
 use crate::domain::services::queue::QueueService;
 use crate::domain::tasks::{
@@ -26,7 +25,6 @@ use crate::domain::tasks::{
 use crate::presentation::api::{AppState, build_router};
 
 const DEFAULT_CLOUD_SYNC_INTERVAL_SECS: u64 = 15;
-const GRACEFUL_DISCONNECT_TIMEOUT_SECS: u64 = 3;
 
 pub async fn run_service(service: ServiceKind) -> ExitCode {
     let settings = match Settings::from_env(service) {
@@ -102,7 +100,6 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut task_handles: Vec<JoinHandle<()>> = Vec::new();
-    let mut engine_cloud_client: Option<CloudClient> = None;
 
     if service == ServiceKind::Engine {
         let queue = QueueService::with_redactor(db.clone(), redactor.clone());
@@ -125,7 +122,7 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
                     Arc::new(EngineRemoteCommandHandler::new(devices_for_tasks, queue));
                 let sync_task = Arc::new(CloudSyncTask::new(
                     local_cloud,
-                    client.clone(),
+                    client,
                     snapshot_provider,
                     command_handler,
                 ));
@@ -133,7 +130,6 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
                     Duration::from_secs(DEFAULT_CLOUD_SYNC_INTERVAL_SECS),
                     shutdown_rx,
                 ));
-                engine_cloud_client = Some(client);
             }
             Err(err) => {
                 logs::warning(
@@ -160,24 +156,6 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let _ = shutdown_tx.send(true);
     for handle in task_handles {
         let _ = handle.await;
-    }
-
-    if service == ServiceKind::Engine
-        && let Some(client) = engine_cloud_client
-    {
-        let local_cloud = LocalCloudService::new(db.clone());
-        if let Ok(Some(_)) = local_cloud.active_credentials().await {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(GRACEFUL_DISCONNECT_TIMEOUT_SECS),
-                local_cloud.disconnect(
-                    &client,
-                    LocalCloudDisconnectRequest {
-                        reason: Some("engine_shutdown".to_owned()),
-                    },
-                ),
-            )
-            .await;
-        }
     }
 
     db.close().await;
