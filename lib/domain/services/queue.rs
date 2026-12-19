@@ -1197,7 +1197,13 @@ impl QueueService {
             AllocationMode::Auto
         });
 
-        let id = new_id();
+        let id = req
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(new_id);
         let now = now_utc();
         let now_s = fmt_ts(now);
         let priority = req.priority.unwrap_or(DEFAULT_RUN_PRIORITY);
@@ -1496,7 +1502,7 @@ impl QueueService {
         let all_runs: Vec<Run> = match &self.db {
             DbPool::Sqlite(pool) => {
                 let sql = format!(
-                    "SELECT {} FROM runs ORDER BY priority DESC, created_at ASC, id ASC",
+                    "SELECT {} FROM runs ORDER BY priority DESC, created_at ASC, rowid ASC",
                     run_select_cols_sqlite()
                 );
                 let rows = sqlx::query(&sql).fetch_all(pool).await?;
@@ -1766,7 +1772,7 @@ impl QueueService {
 
                 let sql = format!(
                     "SELECT {} FROM runs WHERE status = 'queued' AND claimed_by_worker IS NULL \
-                     ORDER BY priority DESC, created_at ASC, id ASC",
+                     ORDER BY priority DESC, created_at ASC, rowid ASC",
                     run_select_cols_sqlite()
                 );
                 let rows = sqlx::query(&sql).fetch_all(&mut *conn).await?;
@@ -4282,7 +4288,13 @@ impl QueueService {
             "details": safe_context,
         });
 
-        let id = new_id();
+        let id = req
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(new_id);
         let now = now_utc();
         let now_s = fmt_ts(now);
 

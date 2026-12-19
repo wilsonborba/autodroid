@@ -3,8 +3,10 @@ pub mod dispatcher;
 
 pub use cloud_sync::{
     BoxFuture, CloudSyncTask, CommandExecutionOutcome, DefaultSnapshotProvider,
-    HeartbeatSnapshotProvider, NoopCommandHandler, RemoteCommandHandler, SyncCycleOutcome,
+    EngineRemoteCommandHandler, EngineSnapshotProvider, HeartbeatSnapshotProvider,
+    NoopCommandHandler, RemoteCommandHandler, SyncCycleOutcome,
 };
+pub use dispatcher::{DispatcherConfig, DispatcherTask, EngineStepExecutor, QueueDispatcher};
 
 use crate::core::settings::ServiceKind;
 

@@ -4,14 +4,27 @@ pub mod domain;
 pub mod presentation;
 
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::core::logs::{self, LogHub, Redactor};
 use crate::core::settings::{ServiceKind, Settings};
+use crate::dal::remote::CloudClient;
 use crate::dal::{DbPool, RemoteClients};
 use crate::domain::SystemService;
+use crate::domain::services::LocalCloudService;
+use crate::domain::services::queue::QueueService;
+use crate::domain::tasks::{
+    CloudSyncTask, DispatcherConfig, DispatcherTask, EngineRemoteCommandHandler,
+    EngineSnapshotProvider,
+};
 use crate::presentation::api::{AppState, build_router};
+
+const DEFAULT_CLOUD_SYNC_INTERVAL_SECS: u64 = 15;
 
 pub async fn run_service(service: ServiceKind) -> ExitCode {
     let settings = match Settings::from_env(service) {
@@ -70,6 +83,7 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let service_name = settings.service.service_name();
     let system = SystemService::new(settings, db.clone(), remote);
     let state = AppState::new(system, hub);
+    let devices_for_tasks = state.devices.clone();
     let router = build_router(state);
 
     let listener = match TcpListener::bind(&bind_addr).await {
@@ -84,6 +98,48 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
         }
     };
 
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut task_handles: Vec<JoinHandle<()>> = Vec::new();
+
+    if service == ServiceKind::Engine {
+        let queue = QueueService::with_redactor(db.clone(), redactor.clone());
+        let dispatcher = Arc::new(DispatcherTask::new(
+            devices_for_tasks.clone(),
+            queue.clone(),
+            DispatcherConfig::default(),
+        ));
+        task_handles.push(dispatcher.spawn(shutdown_rx.clone()));
+
+        match CloudClient::new() {
+            Ok(client) => {
+                let local_cloud = LocalCloudService::new(db.clone());
+                let snapshot_provider = Arc::new(EngineSnapshotProvider::new(
+                    devices_for_tasks.clone(),
+                    queue.clone(),
+                    env!("CARGO_PKG_VERSION"),
+                ));
+                let command_handler =
+                    Arc::new(EngineRemoteCommandHandler::new(devices_for_tasks, queue));
+                let sync_task = Arc::new(CloudSyncTask::new(
+                    local_cloud,
+                    client,
+                    snapshot_provider,
+                    command_handler,
+                ));
+                task_handles.push(sync_task.spawn(
+                    Duration::from_secs(DEFAULT_CLOUD_SYNC_INTERVAL_SECS),
+                    shutdown_rx,
+                ));
+            }
+            Err(err) => {
+                logs::warning(
+                    "bootstrap",
+                    &format!("Cloud HTTP client disabled; sync task not started: {err}"),
+                );
+            }
+        }
+    }
+
     let local_addr = listener
         .local_addr()
         .map(|addr| addr.to_string())
@@ -96,6 +152,11 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal(service_name))
         .await;
+
+    let _ = shutdown_tx.send(true);
+    for handle in task_handles {
+        let _ = handle.await;
+    }
 
     db.close().await;
 

@@ -1,16 +1,22 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
+use crate::core::logs;
+use crate::dal::local::adb::AdbAction;
+use crate::domain::models::device::{DeviceActionRequest, IdentityStatus};
 use crate::domain::models::queue::{
     CreateDecisionRequest, RecordStepIntentRequest, RecordStepOutcomeRequest, Run, RunStatus,
     StepOutcomeKind,
 };
+use crate::domain::services::devices::{DeviceService, DeviceServiceError};
+use crate::domain::services::flows::FlowService;
 use crate::domain::services::queue::{QueueError, QueueService};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -491,5 +497,322 @@ impl QueueDispatcher {
                 }
             }
         }
+    }
+}
+
+fn step_to_adb_action(
+    action_type: &str,
+    selector: &Value,
+    params: &Value,
+    fallback_package: &str,
+) -> Option<AdbAction> {
+    let coord = |key: &str| -> Option<i32> {
+        params
+            .get(key)
+            .or_else(|| selector.get(key))
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+    };
+    let str_param = |key: &str| -> Option<String> {
+        params
+            .get(key)
+            .or_else(|| selector.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    match action_type.trim().to_ascii_lowercase().as_str() {
+        "tap" => Some(AdbAction::Tap {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+        }),
+        "long_press" => Some(AdbAction::LongPress {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+            duration_ms: params
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok()),
+        }),
+        "double_tap" => Some(AdbAction::DoubleTap {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+            interval_ms: params
+                .get("interval_ms")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok()),
+        }),
+        "swipe" => Some(AdbAction::Swipe {
+            x1: coord("x1").unwrap_or(0),
+            y1: coord("y1").unwrap_or(0),
+            x2: coord("x2").unwrap_or(0),
+            y2: coord("y2").unwrap_or(0),
+            duration_ms: params
+                .get("duration_ms")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok()),
+        }),
+        "type_text" => Some(AdbAction::TypeText {
+            text: str_param("text").unwrap_or_default(),
+        }),
+        "keyevent" => Some(AdbAction::Keyevent {
+            keycode: str_param("keycode").unwrap_or_else(|| "KEYCODE_ENTER".to_owned()),
+        }),
+        "back" => Some(AdbAction::Back),
+        "home" => Some(AdbAction::Home),
+        "recents" => Some(AdbAction::Recents),
+        "launch_app" => Some(AdbAction::LaunchApp {
+            package_name: str_param("package_name").unwrap_or_else(|| fallback_package.to_owned()),
+            activity: str_param("activity"),
+        }),
+        "stop_app" => Some(AdbAction::StopApp {
+            package_name: str_param("package_name").unwrap_or_else(|| fallback_package.to_owned()),
+        }),
+        "dump_hierarchy" => Some(AdbAction::DumpHierarchy),
+        "screen_capture" => Some(AdbAction::ScreenCapture),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub struct EngineStepExecutor {
+    devices: DeviceService,
+    flows: FlowService,
+}
+
+impl EngineStepExecutor {
+    pub fn new(devices: DeviceService) -> Self {
+        let flows = FlowService::new(devices.db().clone());
+        Self { devices, flows }
+    }
+}
+
+impl StepExecutor for EngineStepExecutor {
+    fn execute_step(&self, request: StepExecutionRequest) -> BoxFuture<'_, StepExecutionOutcome> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let Some(flow_id) = request.run.flow_id.as_deref() else {
+                return StepExecutionOutcome::Completed {
+                    output: Some(json!({ "executed": true })),
+                    observed_screen: None,
+                    screen_id: None,
+                    has_more_steps: false,
+                    next_step_name: None,
+                    next_intent: None,
+                    next_repeatable: false,
+                    duration_ms: started.elapsed().as_millis() as i64,
+                };
+            };
+
+            let flow = match self.flows.get_flow(flow_id).await {
+                Ok(flow) => flow,
+                Err(err) => {
+                    return StepExecutionOutcome::Failed {
+                        error_code: "flow_not_found".to_owned(),
+                        error_message: err.to_string(),
+                        observed_screen: None,
+                        duration_ms: started.elapsed().as_millis() as i64,
+                    };
+                }
+            };
+
+            let step_idx = request.step_order.saturating_sub(1) as usize;
+            let Some(step) = flow.steps.get(step_idx) else {
+                return StepExecutionOutcome::Completed {
+                    output: Some(json!({ "flow_id": flow.id, "completed": true })),
+                    observed_screen: None,
+                    screen_id: None,
+                    has_more_steps: false,
+                    next_step_name: None,
+                    next_intent: None,
+                    next_repeatable: false,
+                    duration_ms: started.elapsed().as_millis() as i64,
+                };
+            };
+
+            let mut output_json = json!({
+                "flow_id": flow.id,
+                "step_id": step.id,
+                "action_type": step.action_type,
+            });
+
+            if let Some(adb_action) = step_to_adb_action(
+                &step.action_type,
+                &step.selector,
+                &step.params,
+                &flow.package_name,
+            ) {
+                let action_req = DeviceActionRequest {
+                    action: adb_action,
+                    package_name: Some(flow.package_name.clone()),
+                    from_screen: None,
+                    to_screen: None,
+                    from_screen_id: None,
+                    to_screen_id: step.expected_screen_id.clone(),
+                    selector: Some(step.selector.clone()),
+                };
+                match self
+                    .devices
+                    .execute_device_action(&request.device_id, &action_req)
+                    .await
+                {
+                    Ok(res) => {
+                        output_json = serde_json::to_value(res).unwrap_or(output_json);
+                    }
+                    Err(DeviceServiceError::External(reason)) => {
+                        return StepExecutionOutcome::Disconnected {
+                            reason,
+                            observed_screen: None,
+                            duration_ms: started.elapsed().as_millis() as i64,
+                        };
+                    }
+                    Err(err) => {
+                        return StepExecutionOutcome::Failed {
+                            error_code: "step_execution_failed".to_owned(),
+                            error_message: err.to_string(),
+                            observed_screen: None,
+                            duration_ms: started.elapsed().as_millis() as i64,
+                        };
+                    }
+                }
+            }
+
+            let next_step = flow.steps.get(step_idx + 1);
+            StepExecutionOutcome::Completed {
+                output: Some(output_json),
+                observed_screen: None,
+                screen_id: step.expected_screen_id.clone(),
+                has_more_steps: next_step.is_some(),
+                next_step_name: next_step.map(|s| s.name.clone()),
+                next_intent: next_step.map(|s| {
+                    json!({
+                        "step_order": s.step_order,
+                        "action_type": s.action_type,
+                        "flow_id": flow.id,
+                    })
+                }),
+                next_repeatable: next_step.is_some_and(|s| s.repeatable),
+                duration_ms: started.elapsed().as_millis() as i64,
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct DispatcherTask {
+    dispatcher: QueueDispatcher,
+    devices: DeviceService,
+    config: DispatcherConfig,
+}
+
+impl DispatcherTask {
+    pub fn new(devices: DeviceService, queue: QueueService, config: DispatcherConfig) -> Self {
+        let executor = Arc::new(EngineStepExecutor::new(devices.clone()));
+        let dispatcher = QueueDispatcher::new(queue, executor, config.clone());
+        Self {
+            dispatcher,
+            devices,
+            config,
+        }
+    }
+
+    pub fn with_executor(
+        devices: DeviceService,
+        queue: QueueService,
+        executor: Arc<dyn StepExecutor>,
+        config: DispatcherConfig,
+    ) -> Self {
+        let dispatcher = QueueDispatcher::new(queue, executor, config.clone());
+        Self {
+            dispatcher,
+            devices,
+            config,
+        }
+    }
+
+    pub async fn run_once(&self) {
+        let now = Utc::now();
+        if let Err(err) = self.dispatcher.release_expired_reservations(now).await {
+            logs::warning(
+                "tasks.dispatcher",
+                &format!("Failed to release expired reservations: {err}"),
+            );
+        }
+        if let Err(err) = self.devices.release_idle_emulators(now).await {
+            logs::warning(
+                "tasks.dispatcher",
+                &format!("Failed to release idle emulators: {err}"),
+            );
+        }
+
+        let devices = match self.devices.list_devices().await {
+            Ok(list) => list,
+            Err(err) => {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to list devices for dispatch: {err}"),
+                );
+                return;
+            }
+        };
+
+        let workers: Vec<WorkerDevice> = devices
+            .into_iter()
+            .filter(|d| {
+                d.is_active
+                    && d.state == "authorized"
+                    && d.identity_status != IdentityStatus::WaitingIdentityConfirmation
+            })
+            .map(|d| {
+                let worker_id = format!("engine-worker-{}", d.id);
+                WorkerDevice::new(d.id, worker_id, d.group_ids)
+            })
+            .collect();
+
+        if !workers.is_empty() {
+            let _ = self.dispatcher.run_once_parallel(&workers).await;
+        }
+    }
+
+    pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            logs::info("tasks.dispatcher", "Background dispatcher task started");
+            match self.dispatcher.recover_orphans(Utc::now()).await {
+                Ok(recovered) if !recovered.is_empty() => {
+                    logs::info(
+                        "tasks.dispatcher",
+                        &format!("Recovered {} orphaned run(s) on startup", recovered.len()),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    logs::warning(
+                        "tasks.dispatcher",
+                        &format!("Startup orphan recovery failed: {err}"),
+                    );
+                }
+            }
+
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+
+                self.run_once().await;
+
+                tokio::select! {
+                    _ = tokio::time::sleep(self.config.poll_interval) => {}
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            logs::info("tasks.dispatcher", "Background dispatcher task stopped");
+        })
     }
 }
