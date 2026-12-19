@@ -120,7 +120,7 @@ impl CloudClient {
         csrf_token: Option<&str>,
         req: &EnrollEngineRequest,
     ) -> Result<EnrollEngineResponse, CloudClientError> {
-        let url = build_url(base_url, "/me/engines/enroll")?;
+        let url = build_url(base_url, "/engines/enroll")?;
         let mut builder = self.client.post(&url).json(req);
         if let Some(uuid) = user_uuid_id.map(str::trim).filter(|v| !v.is_empty()) {
             builder = builder.header(X_UUID_HEADER, uuid);

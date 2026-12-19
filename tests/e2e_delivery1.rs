@@ -373,7 +373,7 @@ async fn routers_construct_without_route_collisions_and_honor_asodya_base_contra
         assert_eq!(ver["message"]["code"], "version_retrieved");
         assert_eq!(ver["data"]["app_id"], "autodroid");
         assert_eq!(ver["data"]["service"], expected_service);
-        assert_eq!(ver["data"]["version"], "2.0.0");
+        assert_eq!(ver["data"]["version"], env!("CARGO_PKG_VERSION"));
         let deployed_at = ver["data"]["deployed_at"].as_str().expect("deployed_at");
         assert!(deployed_at.ends_with("+07:00"));
         DateTime::parse_from_rfc3339(deployed_at).expect("valid RFC3339 deployed_at");
@@ -904,7 +904,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     );
 
     let cloud_devices: Value = http
-        .get(format!("{}/me/engines/{engine_id}/devices", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}/devices", cloud.base_url))
         .header("x-uuid", owner)
         .send()
         .await
@@ -921,7 +921,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     );
 
     let cloud_stats: Value = http
-        .get(format!("{}/me/engines/{engine_id}/stats", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}/stats", cloud.base_url))
         .header("x-uuid", owner)
         .send()
         .await
@@ -934,7 +934,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     // 3. Owner dispatches remote cloud commands: create group, submit run, stop queue
     let grp_res = http
         .post(format!(
-            "{}/me/engines/{engine_id}/device-groups",
+            "{}/engines/{engine_id}/device-groups",
             cloud.base_url
         ))
         .header("x-uuid", owner)
@@ -948,7 +948,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     assert_eq!(grp_res.status(), StatusCode::CREATED);
 
     let run_res = http
-        .post(format!("{}/me/engines/{engine_id}/runs", cloud.base_url))
+        .post(format!("{}/engines/{engine_id}/runs", cloud.base_url))
         .header("x-uuid", owner)
         .json(&json!({
             "run_id": "cloud-run-001",
@@ -961,10 +961,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     assert_eq!(run_res.status(), StatusCode::CREATED);
 
     let stop_q_res = http
-        .post(format!(
-            "{}/me/engines/{engine_id}/queue/stop",
-            cloud.base_url
-        ))
+        .post(format!("{}/engines/{engine_id}/queue/stop", cloud.base_url))
         .header("x-uuid", owner)
         .send()
         .await
@@ -1031,7 +1028,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
 
     let cloud_run: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/runs/cloud-run-001",
+            "{}/engines/{engine_id}/runs/cloud-run-001",
             cloud.base_url
         ))
         .header("x-uuid", owner)
@@ -1045,7 +1042,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     assert_eq!(cloud_run["data"]["status"], "queued");
 
     let cloud_engine: Value = http
-        .get(format!("{}/me/engines/{engine_id}", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}", cloud.base_url))
         .header("x-uuid", owner)
         .send()
         .await
@@ -1068,7 +1065,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
     assert_eq!(disc_cloud["data"]["enrollment_status"], "disconnected");
 
     let after_disc: Value = http
-        .get(format!("{}/me/engines/{engine_id}", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}", cloud.base_url))
         .header("x-uuid", owner)
         .send()
         .await
@@ -1081,7 +1078,7 @@ async fn cloud_delivery1_full_lifecycle_via_real_routers() {
 
     let blocked_res = http
         .post(format!(
-            "{}/me/engines/{engine_id}/queue/resume",
+            "{}/engines/{engine_id}/queue/resume",
             cloud.base_url
         ))
         .header("x-uuid", owner)
