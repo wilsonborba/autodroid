@@ -29,7 +29,7 @@ use crate::domain::models::{
 };
 use crate::domain::services::LocalCloudService;
 use crate::domain::services::devices::{DeviceService, DeviceServiceError};
-use crate::domain::services::flows::{FlowError, FlowService, ScriptedDeviceDriver};
+use crate::domain::services::flows::{AdbDeviceDriver, FlowError, FlowService};
 use crate::domain::services::planner::{PlannerError, run_planner_benchmark};
 use crate::domain::services::queue::{QueueError, QueueService};
 
@@ -1002,7 +1002,7 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                             );
                         }
                     };
-                    let driver = ScriptedDeviceDriver::from_outcomes(req.step_simulations.clone());
+                    let driver = AdbDeviceDriver::new(self.devices.clone());
                     match self.flows.execute_flow(flow_id, &req, &driver).await {
                         Ok(res) => CommandExecutionOutcome::succeeded(
                             serde_json::to_value(res).unwrap_or_else(|_| json!({})),
@@ -1037,7 +1037,7 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                             );
                         }
                     };
-                    let driver = ScriptedDeviceDriver::from_outcomes(req.step_simulations.clone());
+                    let driver = AdbDeviceDriver::new(self.devices.clone());
                     match self.flows.execute_composed_flows(&req, &driver).await {
                         Ok(res) => CommandExecutionOutcome::succeeded(
                             serde_json::to_value(res).unwrap_or_else(|_| json!({})),
@@ -1103,7 +1103,7 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                             );
                         }
                     };
-                    let driver = ScriptedDeviceDriver::from_outcomes(req.step_simulations.clone());
+                    let driver = AdbDeviceDriver::new(self.devices.clone());
                     match self.flows.navigate_route(&req, &driver).await {
                         Ok(res) => CommandExecutionOutcome::succeeded(
                             serde_json::to_value(res).unwrap_or_else(|_| json!({})),
