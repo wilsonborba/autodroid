@@ -355,7 +355,7 @@ async fn assert_service_endpoints(service: ServiceKind) {
     );
     assert_eq!(body["data"]["app_id"], "autodroid");
     assert_eq!(body["data"]["service"], service.service_name());
-    assert_eq!(body["data"]["version"], "2.0.0");
+    assert_eq!(body["data"]["version"], env!("CARGO_PKG_VERSION"));
     let deployed_at = body["data"]["deployed_at"]
         .as_str()
         .expect("deployed_at string");

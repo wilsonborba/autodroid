@@ -270,17 +270,28 @@ impl CouchDbClient {
         &self,
         engine_id: &str,
         observation_id: &str,
+        schema_version: &str,
         payload: &Value,
-    ) -> Result<Value, RemoteError> {
+    ) -> Result<(String, String), RemoteError> {
         self.ensure_database().await?;
-        let doc_id = format!("observation:{engine_id}:{observation_id}");
+        let doc_id = format!("observation:{engine_id}:{observation_id}:v{schema_version}");
         let doc = json!({
             "doc_type": "observation",
+            "schema_version": schema_version,
             "engine_id": engine_id,
             "observation_id": observation_id,
             "payload": payload,
         });
-        self.put_document(&doc_id, &doc).await
+        let result = self.put_document(&doc_id, &doc).await?;
+        let rev = result
+            .get("rev")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RemoteError::InvalidPayload {
+                target: self.config.safe_target().to_owned(),
+                reason: "CouchDB document write response is missing 'rev'".to_owned(),
+            })?
+            .to_owned();
+        Ok((doc_id, rev))
     }
 
     async fn parse_doc_mutation_response(
