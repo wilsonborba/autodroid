@@ -1,3 +1,5 @@
+pub mod devices;
+
 use serde_json::{Value, json};
 
 use crate::core::logs::Redactor;

@@ -1,4 +1,5 @@
 pub mod cloud_routes;
+pub mod device_routes;
 pub mod engine_routes;
 pub mod schemas;
 
@@ -15,6 +16,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::core::logs::LogHub;
 use crate::core::response::{ApiError, ApiResponse};
 use crate::core::settings::ServiceKind;
+use crate::domain::services::devices::DeviceService;
 use crate::domain::{SystemService, TaskRegistry};
 use crate::presentation::api::schemas::{HealthData, LogsStreamQuery, ReadyData, VersionData};
 
@@ -26,16 +28,24 @@ pub struct AppState {
     pub system: SystemService,
     pub logs: LogHub,
     pub tasks: TaskRegistry,
+    pub devices: DeviceService,
 }
 
 impl AppState {
     pub fn new(system: SystemService, logs: LogHub) -> Self {
         let tasks = TaskRegistry::new(system.settings().service);
+        let devices = DeviceService::new(system.db().clone());
         Self {
             system,
             logs,
             tasks,
+            devices,
         }
+    }
+
+    pub fn with_devices(mut self, devices: DeviceService) -> Self {
+        self.devices = devices;
+        self
     }
 }
 
