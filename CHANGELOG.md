@@ -1,0 +1,333 @@
+# Changelog
+
+
+## v2.0.0 - 2026-12-19
+
+
+### Bug Fixes
+
+- Stop mapper exploration when a click leaves the target app (issue #27)
+
+- Filter candidates by package and prefer in-app back over system back (issue #27 follow-up)
+
+- Relaunch app and replay path back when a click leaves it (issue #28)
+
+- Alembic migrations honor AUTODROID_DATABASE_URL (issue #29)
+
+- Per-screen scroll budget and skip dead-end replays (issue #33)
+
+- Trust real labels over the app's clickable flag when mapping (#37)
+
+- Drop orphaned index before dropping its columns in migration 000005 (#42)
+
+- Explicit --port fails loudly instead of silently swapping ports (#44 follow-up)
+
+- Commit job claim/completion immediately instead of one giant transaction (#46)
+
+- Verify return-to-screen actually worked, ignore volatile status-bar noise in fingerprints (#47)
+
+- Wait for the screen to settle between replay clicks (#48)
+
+- Reconcile orphaned RUNNING jobs on dispatcher startup (#49)
+
+- Prioritize resource_id over dynamic text in mapper flow click selectors
+
+- Make 'autodroid db' work from any cwd, and cover all alembic operations
+
+- Defer alembic import to db subcommands only
+
+- Discover running emulator serial when ANDROID_SERIAL is unset (#69)
+
+- Preserve cloud enrollment across engine service restarts
+
+
+### Chores
+
+- Initial repository structure
+
+- Scaffold autodroid foundation
+
+- Promote feature/main to development for v2.0.0
+
+
+### Documentation
+
+- Add sprint 1 setup and operational flow
+
+- Document mapper levels safety and local artifacts
+
+- Add Scalar API docs and describe every route thoroughly
+
+
+### Features
+
+- Add sqlite job persistence with alembic
+
+- Implement serial dispatcher and job queue services
+
+- Add android dal adapters and ocr fallback
+
+- Add cli commands for job and worker operations
+
+- Add fastapi endpoints for jobs and worker status
+
+- Add linkedin extract profile basic job
+
+- Add home reset flow for android app launches
+
+- Improve linkedin profile navigation
+
+- Scaffold ui mapper module architecture
+
+- Add sqlite persistence for mapper sessions
+
+- Implement mapper exploration engine
+
+- Add mapper screen fingerprinting and loop mitigation
+
+- Add mapper dangerous action guard rails
+
+- Add mapper cli and api operations
+
+- Add local structured export for mapper results
+
+- Add structured colorful logging with cli verbose flag and api tracking
+
+- Avoid duplicate mapper sessions on re-run, add override flag
+
+- Add mapper flows with live graph query, flow crud, and linkedin migration
+
+- Add BFS-checkpoint remap with complement flag and crash resume
+
+- Make mapper flow steps reusable with automatic ancestor-chain resolution
+
+- Add bounded repetition (count/duration/window) for mapper flow steps
+
+- Track mapper flow interaction failures and add opt-in auto-remap via job queue
+
+- Add adaptive route planner for mapper flow navigation (issue #24)
+
+- Structural fingerprint, repetition cutoff and per-action commit for mapper (issue #25)
+
+- Wire mapper flow execution to the route planner for step gaps (issue #26)
+
+- Dedup screens by structural type and scroll-catalog before deepening (issue #30)
+
+- Catalog revealed sub-interfaces without exploring into them (issue #31)
+
+- On-demand device action execution with automatic navigation (issue #32)
+
+- Raw device actions can target a specific mapped screen (issue #32 follow-up)
+
+- Interleave scroll and interaction, new empty-scroll stop signal (issue #34)
+
+- Add type_text action to device actions (#35)
+
+- Deep mode maps until genuinely done, no action budget (#36)
+
+- Narrate mapper decisions at debug level (#38)
+
+- WS /logs/stream tails the log file live (#39)
+
+- Extend decision-level debug logging to API, CLI and Flow execution (#40)
+
+- Add mapper screen remap endpoint (#41)
+
+- Move serve-api to a top-level CLI command (#43)
+
+- Verify port availability and persist resolved API endpoint locally (#44)
+
+- Model mapper local navigation semantics (#50)
+
+- Persist mapper return actions (#51)
+
+- Add mapper completion states (#52)
+
+- Add mapper recovery planner integration (#53)
+
+- Add mapper exploration frontier scheduler (#54)
+
+- Normalize mapper screens by canonical structure (#55)
+
+- Use multi-route graph semantics for mapper restart paths (#56)
+
+- Expose mapper live progress views (#57)
+
+- Finish mapper observability, on-demand learning and churn detection
+
+- Support long_click_bounds and type_text in mapper on-demand actions
+
+- Full gesture taxonomy parity across adapter, Flow, and Mapper on-demand
+
+- Add android-sources route for app file storage on the emulator
+
+- Add Autodroid service orchestration scripts
+
+- Add android worker service and update linkedin/mapper flow adapters
+
+- Scaffold Rust workspace, storage selection, and Asodya API foundation (#71)
+
+- Add guided cross-OS installer, service scripts, migrate runner, and docs (#76)
+
+- Add device discovery, ADB Wi-Fi pairing, identity dedup, allocation policy, and groups (#72)
+
+- Add persistent queue, dispatcher, sign-in takeover, and durable decisions (#74)
+
+- Add action recording, weighted Dijkstra planner, and composable flows (#73)
+
+- Implement Asodya cloud backend and engine enrollment (#75)
+
+- Wire engine runtime dispatcher, cloud sync, action recording, and e2e tests
+
+
+### Refactoring
+
+- Share scroll+interact loop between new and resumed screens (wip #41)
+
+- Move alembic and the SQLite db location into lib/dal (#45)
+
+
+### Tests
+
+- Auto-isolate the database pytest runs against
+
+
+### merge
+
+- Integrate issue #1 foundation scaffold
+
+- Integrate issue #2 sqlite job persistence
+
+- Integrate issue #3 serial dispatcher and scheduling
+
+- Integrate issue #4 android dal adapters
+
+- Integrate issue #5 cli operations
+
+- Integrate issue #6 api jobs and worker status
+
+- Integrate issue #7 linkedin basic extraction
+
+- Integrate issue #8 sprint 1 documentation
+
+- Integrate home reset flow for android launches
+
+- Integrate linkedin profile navigation improvements
+
+- Integrate issue #9 ui mapper scaffold
+
+- Integrate issue #10 mapper sqlite persistence
+
+- Integrate issue #11 mapper exploration engine
+
+- Integrate issue #12 mapper fingerprinting
+
+- Integrate issue #13 mapper safety guard rails
+
+- Integrate issue #14 mapper cli and api
+
+- Integrate issue #15 mapper export
+
+- Integrate issue #16 mapper documentation
+
+- Integrate issue #17 structured logging
+
+- Integrate issue #19 mapper session reuse
+
+- Integrate issue #18 mapper flows
+
+- Integrate issue #20 mapper checkpoint remap
+
+- Integrate issue #23 mapper flow reusable steps
+
+- Integrate issue #22 mapper flow step limits
+
+- Integrate issue #21 mapper failure tracking and auto-remap
+
+- Integrate issue #24 mapper flow route planner
+
+- Integrate issue #25 mapper structural fingerprint and repetition cutoff
+
+- Integrate issue #26 mapper flow route planner wiring
+
+- Integrate issue #27 mapper cross-app leak fix
+
+- Integrate candidate package filtering and in-app back preference
+
+- Integrate issue #28 mapper relaunch-and-replay recovery
+
+- Integrate issue #29 alembic database url fix
+
+- Integrate issue #30 structural dedup and scroll-first exploration
+
+- Integrate issue #31 peek-without-executing
+
+- Integrate issue #32 on-demand device actions
+
+- Integrate target_screen_id for raw device actions
+
+- Integrate Scalar docs and full API route documentation
+
+- Integrate issue #33 scroll budget and replay fixes
+
+- Integrate issue #34 interleaved scroll and interaction
+
+- Integrate issue #35 type_text device action
+
+- Bring feature/main into development
+
+- Integrate issue #36 deep mode unbounded actions
+
+- Integrate issue #37 trust real labels over clickable flag
+
+- Integrate issue #38 mapper decision debug logging
+
+- Integrate issue #39 logs websocket stream
+
+- Integrate issue #40 system-wide debug logging
+
+- Integrate issue #41 mapper screen remap endpoint
+
+- Integrate issue #42 alembic orphaned index fix
+
+- Integrate issue #43 serve-api as top-level command
+
+- Integrate issue #44 API port verification and local state
+
+- Integrate #44 follow-up, explicit port semantics fix
+
+- Integrate issue #45 alembic and db reorganized into dal
+
+- Integrate issue #46 dispatcher commit timing and job progress visibility
+
+- Integrate issue #47 mapper return-to-screen verification and fingerprint fix
+
+- Integrate issue #48 replay click settle delay
+
+- Integrate issue #49 orphaned job reconciliation and run_after timezone fix
+
+- Integrate issue #50 mapper navigation semantics
+
+- Integrate issue #51 mapper return graph
+
+- Integrate issue #52 mapper completion states
+
+- Integrate issue #53 mapper recovery planner
+
+- Integrate issue #54 frontier scheduler
+
+- Integrate issue #55 canonical screen persistence
+
+- Integrate issue #56 multi-route graph semantics
+
+- Integrate mapper graph exploration follow-ups (#53 #54 #55 #56)
+
+- Integrate issue #57 mapper live progress
+
+- Integrate mapper runtime observability, on-demand learning and churn detection
+
+- Add Autodroid service orchestration
+
+- Integrate feature/main into development
+
+
