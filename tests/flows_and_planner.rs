@@ -1,0 +1,1639 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use sqlx::Row;
+use tempfile::TempDir;
+use tower::ServiceExt;
+
+use autodroid::core::logs::LogHub;
+use autodroid::core::settings::{ServiceKind, Settings};
+use autodroid::dal::{DbPool, RemoteClients};
+use autodroid::domain::SystemService;
+use autodroid::domain::models::{
+    ActionObservation, ActionOutcomeKind, BenchmarkTaskSpec, ComposeFlowItem, ComposeRunRequest,
+    CreateFlowRequest, CreateFlowStepRequest, ExecuteFlowRequest, FlowInputSpec,
+    RecordedTransition, RoutePlanRequest, ScreenElement, ScreenObservation, ScreenSnapshot,
+    WaitScreenOutcome,
+};
+use autodroid::domain::services::{
+    BoxFuture, DeviceDriver, DriverActionAck, DriverError, FewestStepsPlanner, FlowError,
+    FlowService, RecordingService, RoutePlanner, WeightedDijkstraPlanner,
+    compute_screen_fingerprint, match_screen, run_planner_benchmark, wait_for_expected_screen,
+};
+use autodroid::presentation::api::{AppState, build_router};
+
+async fn setup_test_db() -> (TempDir, DbPool, Settings) {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("autodroid_flow_test.db");
+    let mut env = HashMap::new();
+    env.insert(
+        "AUTODROID_SQLITE_PATH".to_owned(),
+        db_path.to_string_lossy().into_owned(),
+    );
+    let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
+    let db = DbPool::connect(&settings).await.expect("connect sqlite");
+    (temp, db, settings)
+}
+
+async fn read_json(res: axum::response::Response) -> Value {
+    let mut stream = res.into_body().into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        buf.extend_from_slice(&chunk.expect("body chunk"));
+    }
+    serde_json::from_slice(&buf).expect("valid json")
+}
+
+fn search_results_snapshot(query_text: &str, items: Vec<&str>) -> ScreenSnapshot {
+    let mut elements = vec![
+        ScreenElement {
+            resource_id: Some("com.example.shop:id/search_box".to_owned()),
+            class_name: Some("android.widget.EditText".to_owned()),
+            text: Some(query_text.to_owned()),
+            content_desc: Some("Search input".to_owned()),
+            clickable: true,
+            editable: true,
+            scrollable: false,
+            is_dynamic_content: false,
+            container_role: None,
+        },
+        ScreenElement {
+            resource_id: Some("com.example.shop:id/search_btn".to_owned()),
+            class_name: Some("android.widget.Button".to_owned()),
+            text: Some("Search".to_owned()),
+            content_desc: Some("Submit search".to_owned()),
+            clickable: true,
+            editable: false,
+            scrollable: false,
+            is_dynamic_content: false,
+            container_role: None,
+        },
+        ScreenElement {
+            resource_id: Some("com.example.shop:id/results_list".to_owned()),
+            class_name: Some("androidx.recyclerview.widget.RecyclerView".to_owned()),
+            text: None,
+            content_desc: None,
+            clickable: false,
+            editable: false,
+            scrollable: true,
+            is_dynamic_content: false,
+            container_role: Some("results_list".to_owned()),
+        },
+    ];
+
+    if items.is_empty() {
+        elements.push(ScreenElement {
+            resource_id: Some("com.example.shop:id/empty_results".to_owned()),
+            class_name: Some("android.widget.TextView".to_owned()),
+            text: Some("No results found".to_owned()),
+            content_desc: None,
+            clickable: false,
+            editable: false,
+            scrollable: false,
+            is_dynamic_content: true,
+            container_role: Some("empty_state".to_owned()),
+        });
+    } else {
+        for (i, title) in items.iter().enumerate() {
+            elements.push(ScreenElement {
+                resource_id: Some(format!("com.example.shop:id/result_item_{i}")),
+                class_name: Some("android.widget.TextView".to_owned()),
+                text: Some((*title).to_owned()),
+                content_desc: None,
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                is_dynamic_content: true,
+                container_role: Some("list_item".to_owned()),
+            });
+        }
+    }
+
+    ScreenSnapshot {
+        package_name: "com.example.shop".to_owned(),
+        activity_name: Some("SearchResultsActivity".to_owned()),
+        title: Some("Search".to_owned()),
+        hierarchy_xml: None,
+        elements,
+        app_version: Some("1.0.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        device_id: Some("dev-1".to_owned()),
+        metadata: json!({}),
+    }
+}
+
+fn home_snapshot() -> ScreenSnapshot {
+    ScreenSnapshot {
+        package_name: "com.example.shop".to_owned(),
+        activity_name: Some("HomeActivity".to_owned()),
+        title: Some("Home".to_owned()),
+        hierarchy_xml: None,
+        elements: vec![
+            ScreenElement {
+                resource_id: Some("com.example.shop:id/nav_home".to_owned()),
+                class_name: Some("android.widget.Button".to_owned()),
+                text: Some("Home".to_owned()),
+                content_desc: None,
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                is_dynamic_content: false,
+                container_role: None,
+            },
+            ScreenElement {
+                resource_id: Some("com.example.shop:id/nav_cart".to_owned()),
+                class_name: Some("android.widget.Button".to_owned()),
+                text: Some("Cart".to_owned()),
+                content_desc: None,
+                clickable: true,
+                editable: false,
+                scrollable: false,
+                is_dynamic_content: false,
+                container_role: None,
+            },
+        ],
+        app_version: Some("1.0.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        device_id: Some("dev-1".to_owned()),
+        metadata: json!({}),
+    }
+}
+
+#[test]
+fn structural_screen_recognition_tolerates_dynamic_and_empty_search_results() {
+    let rust_results = search_results_snapshot("Rust", vec!["Rust Programming", "Rust Async"]);
+    let go_results = search_results_snapshot("Go", vec!["Go Concurrency"]);
+    let empty_results = search_results_snapshot("Zig", vec![]);
+    let home = home_snapshot();
+
+    let (fp_rust, _) = compute_screen_fingerprint(&rust_results);
+    let (fp_go, _) = compute_screen_fingerprint(&go_results);
+    let (fp_empty, _) = compute_screen_fingerprint(&empty_results);
+    let (fp_home, _) = compute_screen_fingerprint(&home);
+
+    assert_eq!(fp_rust, fp_go);
+    assert_eq!(fp_rust, fp_empty);
+    assert_ne!(fp_rust, fp_home);
+
+    let xml_populated = r#"
+    <hierarchy rotation="0">
+      <node class="android.widget.FrameLayout">
+        <node resource-id="com.example.shop:id/search_box" class="android.widget.EditText" text="Rust" clickable="true"/>
+        <node resource-id="com.example.shop:id/results_list" class="androidx.recyclerview.widget.RecyclerView" scrollable="true">
+          <node resource-id="com.example.shop:id/row_0" class="android.widget.TextView" text="Rust Book"/>
+          <node resource-id="com.example.shop:id/row_1" class="android.widget.TextView" text="Cargo Guide"/>
+        </node>
+      </node>
+    </hierarchy>"#;
+    let xml_empty = r#"
+    <hierarchy rotation="0">
+      <node class="android.widget.FrameLayout">
+        <node resource-id="com.example.shop:id/search_box" class="android.widget.EditText" text="Go" clickable="true"/>
+        <node resource-id="com.example.shop:id/results_list" class="androidx.recyclerview.widget.RecyclerView" scrollable="true">
+          <node resource-id="com.example.shop:id/empty_state" class="android.widget.TextView" text="No results found"/>
+        </node>
+      </node>
+    </hierarchy>"#;
+
+    let snap_xml_pop = ScreenSnapshot {
+        package_name: "com.example.shop".to_owned(),
+        activity_name: Some("SearchResultsActivity".to_owned()),
+        title: None,
+        hierarchy_xml: Some(xml_populated.to_owned()),
+        elements: vec![],
+        app_version: None,
+        android_version: None,
+        device_id: None,
+        metadata: json!({}),
+    };
+    let snap_xml_empty = ScreenSnapshot {
+        hierarchy_xml: Some(xml_empty.to_owned()),
+        ..snap_xml_pop.clone()
+    };
+
+    assert_eq!(
+        compute_screen_fingerprint(&snap_xml_pop).0,
+        compute_screen_fingerprint(&snap_xml_empty).0
+    );
+}
+
+#[tokio::test]
+async fn recording_persists_all_four_outcomes_versions_and_ewma_metrics() {
+    let (_tmp, db, _settings) = setup_test_db().await;
+    let recording = RecordingService::new(db.clone());
+    let home = home_snapshot();
+    let search = search_results_snapshot("Rust", vec!["Book"]);
+
+    let res_sent = recording
+        .record_observation(&ScreenObservation {
+            id: None,
+            user_uuid_id: Some("user-1".to_owned()),
+            run_id: Some("run-a".to_owned()),
+            device_id: Some("dev-1".to_owned()),
+            package_name: "com.example.shop".to_owned(),
+            app_version: Some("1.2.0".to_owned()),
+            android_version: Some("14".to_owned()),
+            from_screen: Some(home.clone()),
+            from_screen_id: None,
+            to_screen: None,
+            to_screen_id: None,
+            expected_screen_id: None,
+            transition_id: None,
+            action_type: "tap".to_owned(),
+            selector: json!({ "id": "search_tab" }),
+            action_payload: json!({ "x": 100, "y": 200 }),
+            outcome_kind: ActionOutcomeKind::CommandSent,
+            duration_ms: 120,
+            recovery_ms: 0,
+            repeatable: true,
+            is_dangerous: false,
+            is_relaunch: false,
+            context: json!({ "source": "api" }),
+            observed_at: None,
+        })
+        .await
+        .expect("record command_sent");
+    assert_eq!(
+        res_sent.observation.outcome_kind,
+        ActionOutcomeKind::CommandSent
+    );
+    assert!(res_sent.transition.is_none());
+
+    let res_ok = recording
+        .record_observation(&ScreenObservation {
+            id: None,
+            user_uuid_id: Some("user-1".to_owned()),
+            run_id: Some("run-a".to_owned()),
+            device_id: Some("dev-1".to_owned()),
+            package_name: "com.example.shop".to_owned(),
+            app_version: Some("1.2.0".to_owned()),
+            android_version: Some("14".to_owned()),
+            from_screen: Some(home.clone()),
+            from_screen_id: None,
+            to_screen: Some(search.clone()),
+            to_screen_id: None,
+            expected_screen_id: None,
+            transition_id: None,
+            action_type: "tap".to_owned(),
+            selector: json!({ "id": "search_tab" }),
+            action_payload: json!({}),
+            outcome_kind: ActionOutcomeKind::ConfirmedArrival,
+            duration_ms: 500,
+            recovery_ms: 0,
+            repeatable: true,
+            is_dangerous: false,
+            is_relaunch: false,
+            context: json!({}),
+            observed_at: None,
+        })
+        .await
+        .expect("record confirmed_arrival");
+    let t1 = res_ok.transition.expect("transition created");
+    assert_eq!(t1.success_count, 1);
+    assert_eq!(t1.failure_count, 0);
+    assert_eq!(t1.last_app_version.as_deref(), Some("1.2.0"));
+    assert_eq!(t1.last_android_version.as_deref(), Some("14"));
+    assert!((t1.ewma_duration_ms - 500.0).abs() < 1e-6);
+
+    let search_id = res_ok.to_screen.as_ref().expect("to_screen").id.clone();
+
+    let res_wrong = recording
+        .record_observation(&ScreenObservation {
+            id: None,
+            user_uuid_id: None,
+            run_id: None,
+            device_id: Some("dev-1".to_owned()),
+            package_name: "com.example.shop".to_owned(),
+            app_version: Some("1.2.0".to_owned()),
+            android_version: Some("14".to_owned()),
+            from_screen: Some(home.clone()),
+            from_screen_id: None,
+            to_screen: None,
+            to_screen_id: None,
+            expected_screen_id: Some(search_id.clone()),
+            transition_id: Some(t1.id.clone()),
+            action_type: "tap".to_owned(),
+            selector: json!({ "id": "search_tab" }),
+            action_payload: json!({}),
+            outcome_kind: ActionOutcomeKind::WrongScreen,
+            duration_ms: 700,
+            recovery_ms: 1500,
+            repeatable: true,
+            is_dangerous: false,
+            is_relaunch: false,
+            context: json!({}),
+            observed_at: None,
+        })
+        .await
+        .expect("record wrong_screen");
+    let t2 = res_wrong.transition.expect("transition updated");
+    assert_eq!(t2.success_count, 1);
+    assert_eq!(t2.failure_count, 1);
+    assert_eq!(t2.wrong_screen_count, 1);
+    assert_eq!(t2.unknown_count, 0);
+    assert!((t2.recovery_ms_avg - 1500.0).abs() < 1e-6);
+    assert!((t2.ewma_duration_ms - 560.0).abs() < 1e-6);
+
+    let res_unk = recording
+        .record_observation(&ScreenObservation {
+            id: None,
+            user_uuid_id: None,
+            run_id: None,
+            device_id: Some("dev-1".to_owned()),
+            package_name: "com.example.shop".to_owned(),
+            app_version: Some("1.2.0".to_owned()),
+            android_version: Some("14".to_owned()),
+            from_screen: Some(home),
+            from_screen_id: None,
+            to_screen: None,
+            to_screen_id: None,
+            expected_screen_id: Some(search_id),
+            transition_id: Some(t1.id.clone()),
+            action_type: "tap".to_owned(),
+            selector: json!({ "id": "search_tab" }),
+            action_payload: json!({}),
+            outcome_kind: ActionOutcomeKind::Unknown,
+            duration_ms: 600,
+            recovery_ms: 2500,
+            repeatable: true,
+            is_dangerous: false,
+            is_relaunch: false,
+            context: json!({}),
+            observed_at: None,
+        })
+        .await
+        .expect("record unknown");
+    let t3 = res_unk.transition.expect("transition updated again");
+    assert_eq!(t3.failure_count, 2);
+    assert_eq!(t3.unknown_count, 1);
+    assert!((t3.recovery_ms_avg - 2000.0).abs() < 1e-6);
+
+    let obs = recording
+        .list_observations(Some("com.example.shop"), None, 50)
+        .await
+        .expect("list observations");
+    assert_eq!(obs.len(), 4);
+
+    let matched = match_screen(
+        &search_results_snapshot("Anything", vec![]),
+        &recording
+            .list_screens(Some("com.example.shop"))
+            .await
+            .expect("list screens"),
+    )
+    .expect("empty results matches recorded search screen");
+    assert!(matched.exact_fingerprint);
+
+    db.close().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_edge(
+    id: &str,
+    from: &str,
+    to: &str,
+    success: i64,
+    failure: i64,
+    duration_ms: i64,
+    recovery_ms: f64,
+    repeatable: bool,
+    app_version: Option<&str>,
+) -> RecordedTransition {
+    let now = Utc::now();
+    RecordedTransition {
+        id: id.to_owned(),
+        user_uuid_id: None,
+        package_name: "com.example.app".to_owned(),
+        from_screen_id: from.to_owned(),
+        to_screen_id: to.to_owned(),
+        action_type: "tap".to_owned(),
+        selector: json!({ "id": id }),
+        is_dangerous: false,
+        repeatable,
+        is_relaunch: false,
+        success_count: success,
+        failure_count: failure,
+        unknown_count: 0,
+        wrong_screen_count: failure,
+        avg_duration_ms: duration_ms,
+        ewma_duration_ms: duration_ms as f64,
+        recovery_ms_avg: recovery_ms,
+        last_app_version: app_version.map(ToOwned::to_owned),
+        last_android_version: Some("14".to_owned()),
+        last_device_id: Some("dev-1".to_owned()),
+        last_outcome_kind: Some(ActionOutcomeKind::ConfirmedArrival),
+        last_used_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[test]
+fn weighted_dijkstra_prefers_reliable_multistep_evaluates_before_truncation_and_relaunch() {
+    let now = Utc::now();
+    let planner = WeightedDijkstraPlanner::new();
+    let fewest = FewestStepsPlanner::new();
+
+    // 1. Reliable 2-step vs unreliable shortcut + candidate truncation after failure cost
+    let transitions = vec![
+        make_edge(
+            "shortcut-fast-flaky-1",
+            "home",
+            "dest",
+            50,
+            50,
+            450,
+            2500.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "shortcut-fast-flaky-2",
+            "home",
+            "dest",
+            40,
+            60,
+            400,
+            2500.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "shortcut-fast-flaky-3",
+            "home",
+            "dest",
+            30,
+            70,
+            350,
+            2500.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "reliable-1",
+            "home",
+            "mid",
+            95,
+            5,
+            600,
+            500.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "reliable-2",
+            "mid",
+            "dest",
+            95,
+            5,
+            600,
+            500.0,
+            true,
+            Some("1.0"),
+        ),
+    ];
+
+    let req = RoutePlanRequest {
+        package_name: "com.example.app".to_owned(),
+        current_screen_id: "home".to_owned(),
+        destination_screen_id: "dest".to_owned(),
+        app_version: Some("1.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        device_id: Some("dev-1".to_owned()),
+        allow_dangerous_actions: false,
+        allow_relaunch: false,
+        app_entry_screen_id: None,
+        relaunch_startup_ms: None,
+        max_alternatives: Some(2),
+        candidate_limit: Some(3),
+        now: Some(now),
+    };
+
+    let fewest_res = fewest.plan(&req, &transitions, &[]).expect("fewest steps");
+    assert_eq!(fewest_res.selected_steps.len(), 1);
+    assert!(
+        fewest_res.selected_steps[0]
+            .transition_id
+            .starts_with("shortcut")
+    );
+
+    let weighted_res = planner
+        .plan(&req, &transitions, &[])
+        .expect("weighted dijkstra");
+    assert_eq!(weighted_res.planner_version, "weighted-dijkstra-v1");
+    assert_eq!(weighted_res.scorer_version, "expected-retry-v1");
+    assert_eq!(weighted_res.selected_steps.len(), 2);
+    assert_eq!(weighted_res.selected_steps[0].transition_id, "reliable-1");
+    assert_eq!(weighted_res.selected_steps[1].transition_id, "reliable-2");
+    assert_eq!(weighted_res.truncated_candidates, 1);
+    assert!(weighted_res.estimated_cost_ms < 1600.0);
+
+    // 2. App restart / relaunch candidate edge
+    let relaunch_transitions = vec![
+        make_edge(
+            "entry-to-dest",
+            "entry",
+            "dest",
+            40,
+            0,
+            500,
+            300.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "stuck-flaky",
+            "stuck",
+            "dest",
+            10,
+            90,
+            800,
+            4000.0,
+            true,
+            Some("1.0"),
+        ),
+    ];
+    let relaunch_req = RoutePlanRequest {
+        package_name: "com.example.app".to_owned(),
+        current_screen_id: "stuck".to_owned(),
+        destination_screen_id: "dest".to_owned(),
+        app_version: Some("1.0".to_owned()),
+        android_version: None,
+        device_id: None,
+        allow_dangerous_actions: false,
+        allow_relaunch: true,
+        app_entry_screen_id: Some("entry".to_owned()),
+        relaunch_startup_ms: Some(1800.0),
+        max_alternatives: Some(2),
+        candidate_limit: None,
+        now: Some(now),
+    };
+    let relaunch_plan = planner
+        .plan(&relaunch_req, &relaunch_transitions, &[])
+        .expect("relaunch plan");
+    assert!(relaunch_plan.selected_steps[0].is_relaunch);
+    assert_eq!(relaunch_plan.selected_steps[0].action_type, "launch_app");
+    assert_eq!(
+        relaunch_plan.selected_steps[1].transition_id,
+        "entry-to-dest"
+    );
+
+    // 3. Never auto-repeat non-repeatable / submission action using retry formula
+    let submit_transitions = vec![make_edge(
+        "submit-payment",
+        "review",
+        "receipt",
+        9,
+        1,
+        500,
+        1000.0,
+        false,
+        Some("1.0"),
+    )];
+    let submit_req = RoutePlanRequest {
+        current_screen_id: "review".to_owned(),
+        destination_screen_id: "receipt".to_owned(),
+        allow_relaunch: false,
+        app_entry_screen_id: None,
+        ..req.clone()
+    };
+    let submit_plan = planner
+        .plan(&submit_req, &submit_transitions, &[])
+        .expect("single-shot non-repeatable plan");
+    let step = &submit_plan.selected_steps[0];
+    assert!(!step.repeatable);
+    assert!(!step.auto_retry_allowed);
+    let expected_single_shot =
+        step.expected_attempt_ms + step.failure_probability * step.recovery_ms;
+    assert!((step.estimated_cost_ms - expected_single_shot).abs() < 1e-6);
+
+    // Uncertain non-repeatable edge is excluded when unreliable
+    let uncertain_submit = vec![make_edge(
+        "uncertain-pay",
+        "review",
+        "receipt",
+        1,
+        9,
+        500,
+        1000.0,
+        false,
+        Some("1.0"),
+    )];
+    let err = planner
+        .plan(&submit_req, &uncertain_submit, &[])
+        .expect_err("uncertain non-repeatable edge must not be auto-retried");
+    assert!(err.to_string().contains("no route found"));
+
+    // 4. App-version uncertainty decay: stale old-version evidence loses to fresh new-version evidence
+    let stale_vs_fresh = vec![
+        make_edge(
+            "old-ver-shortcut",
+            "home",
+            "dest",
+            50,
+            0,
+            400,
+            500.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "new-ver-step1",
+            "home",
+            "mid",
+            50,
+            0,
+            300,
+            300.0,
+            true,
+            Some("2.0"),
+        ),
+        make_edge(
+            "new-ver-step2",
+            "mid",
+            "dest",
+            50,
+            0,
+            300,
+            300.0,
+            true,
+            Some("2.0"),
+        ),
+    ];
+    let v2_req = RoutePlanRequest {
+        app_version: Some("2.0".to_owned()),
+        ..req
+    };
+    let v2_plan = planner
+        .plan(&v2_req, &stale_vs_fresh, &[])
+        .expect("v2 plan");
+    assert_eq!(v2_plan.selected_steps.len(), 2);
+    assert_eq!(v2_plan.selected_steps[0].transition_id, "new-ver-step1");
+    assert!(v2_plan.selected_steps[0].version_matched);
+
+    // Also verify observation-level recency weighting
+    let obs_edge = make_edge(
+        "edge-obs",
+        "home",
+        "dest",
+        10,
+        10,
+        500,
+        1000.0,
+        true,
+        Some("2.0"),
+    );
+    let old_obs = ActionObservation {
+        id: "o1".to_owned(),
+        user_uuid_id: None,
+        run_id: None,
+        device_id: None,
+        package_name: "com.example.app".to_owned(),
+        app_version: Some("2.0".to_owned()),
+        android_version: None,
+        from_screen_id: Some("home".to_owned()),
+        to_screen_id: Some("dest".to_owned()),
+        expected_screen_id: Some("dest".to_owned()),
+        transition_id: Some("edge-obs".to_owned()),
+        from_fingerprint: None,
+        to_fingerprint: None,
+        action_type: "tap".to_owned(),
+        selector: json!({}),
+        action_payload: json!({}),
+        outcome_kind: ActionOutcomeKind::WrongScreen,
+        duration_ms: 900,
+        recovery_ms: 3000,
+        repeatable: true,
+        is_dangerous: false,
+        context: json!({}),
+        observed_at: now - chrono::Duration::days(60),
+        created_at: now,
+    };
+    let fresh_obs = ActionObservation {
+        id: "o2".to_owned(),
+        outcome_kind: ActionOutcomeKind::ConfirmedArrival,
+        duration_ms: 300,
+        recovery_ms: 0,
+        observed_at: now,
+        ..old_obs.clone()
+    };
+    let obs_plan = planner
+        .plan(&v2_req, &[obs_edge], &[old_obs, fresh_obs])
+        .expect("recency weighted plan");
+    assert!(obs_plan.selected_steps[0].expected_attempt_ms < 500.0);
+}
+
+#[test]
+fn deterministic_benchmark_weighted_dijkstra_beats_fewest_steps() {
+    let now = Utc::now();
+    let tasks = vec![BenchmarkTaskSpec {
+        name: "shortcut_vs_two_step".to_owned(),
+        request: RoutePlanRequest {
+            package_name: "com.example.app".to_owned(),
+            current_screen_id: "home".to_owned(),
+            destination_screen_id: "checkout".to_owned(),
+            app_version: Some("1.0".to_owned()),
+            android_version: Some("14".to_owned()),
+            device_id: Some("bench".to_owned()),
+            allow_dangerous_actions: false,
+            allow_relaunch: false,
+            app_entry_screen_id: None,
+            relaunch_startup_ms: None,
+            max_alternatives: Some(2),
+            candidate_limit: None,
+            now: Some(now),
+        },
+        transitions: vec![
+            make_edge(
+                "shortcut",
+                "home",
+                "checkout",
+                40,
+                60,
+                450,
+                2500.0,
+                true,
+                Some("1.0"),
+            ),
+            make_edge(
+                "step1",
+                "home",
+                "cart",
+                95,
+                5,
+                600,
+                500.0,
+                true,
+                Some("1.0"),
+            ),
+            make_edge(
+                "step2",
+                "cart",
+                "checkout",
+                95,
+                5,
+                600,
+                500.0,
+                true,
+                Some("1.0"),
+            ),
+        ],
+        observations: vec![],
+        trials: 300,
+    }];
+
+    let bench = run_planner_benchmark(&tasks, 2026).expect("benchmark");
+    assert!(bench.weighted_wins_on_median_ms);
+    assert!(bench.weighted_wins_on_p95_ms);
+    assert!(
+        bench.weighted_dijkstra.confirmed_arrival_rate >= bench.fewest_steps.confirmed_arrival_rate
+    );
+    assert!(bench.weighted_dijkstra.median_time_ms < bench.fewest_steps.median_time_ms);
+    assert!(bench.weighted_dijkstra.p95_time_ms < bench.fewest_steps.p95_time_ms);
+}
+
+struct SpyDeviceDriver {
+    action_calls: AtomicUsize,
+    active_app: Mutex<Option<String>>,
+    fail_second_app_switch: bool,
+    step_fail_on_call: Option<usize>,
+}
+
+impl DeviceDriver for SpyDeviceDriver {
+    fn execute_action<'a>(
+        &'a self,
+        _device_id: &'a str,
+        package_name: &'a str,
+        _action_type: &'a str,
+        _selector: &'a Value,
+        _params: &'a Value,
+    ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
+        Box::pin(async move {
+            let n = self.action_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            *self.active_app.lock().expect("lock") = Some(package_name.to_owned());
+            if self.step_fail_on_call == Some(n) {
+                return Err(DriverError::CommandFailed(
+                    "simulated later step failure".to_owned(),
+                ));
+            }
+            Ok(DriverActionAck {
+                duration_ms: 15,
+                recovery_ms: 0,
+                immediate_screen: None,
+            })
+        })
+    }
+
+    fn capture_screen<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _expected_package: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<ScreenSnapshot>, DriverError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn current_app_package<'a>(
+        &'a self,
+        _device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, DriverError>> {
+        Box::pin(async move { Ok(self.active_app.lock().expect("lock").clone()) })
+    }
+
+    fn launch_app<'a>(
+        &'a self,
+        _device_id: &'a str,
+        package_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move {
+            if self.fail_second_app_switch && package_name == "com.example.mail" {
+                return Ok(());
+            }
+            *self.active_app.lock().expect("lock") = Some(package_name.to_owned());
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn input_validation_branch_and_false_value_plus_cross_app_composition() {
+    let (_tmp, db, _settings) = setup_test_db().await;
+    let flows = FlowService::new(db.clone());
+
+    let files_flow = flows
+        .create_flow(&CreateFlowRequest {
+            user_uuid_id: Some("u-1".to_owned()),
+            slug: Some("pick-file".to_owned()),
+            name: "Pick File".to_owned(),
+            description: None,
+            package_name: "com.example.files".to_owned(),
+            allow_dangerous_actions: false,
+            config: json!({}),
+            steps: vec![CreateFlowStepRequest {
+                step_order: Some(1),
+                name: "select_file".to_owned(),
+                shared_step_id: None,
+                child_flow_id: None,
+                action_type: "tap".to_owned(),
+                selector: json!({ "text": "{{filename}}" }),
+                params: json!({ "include_hidden": "{{include_hidden}}" }),
+                expected_screen_id: None,
+                timeout_ms: 500,
+                max_retries: 0,
+                is_dangerous: false,
+                repeatable: true,
+            }],
+            inputs: vec![
+                FlowInputSpec {
+                    id: None,
+                    flow_id: None,
+                    input_key: "filename".to_owned(),
+                    input_type: "string".to_owned(),
+                    is_required: true,
+                    is_secret: false,
+                    default_value: None,
+                    branch_name: None,
+                    description: None,
+                    created_at: None,
+                    updated_at: None,
+                },
+                FlowInputSpec {
+                    id: None,
+                    flow_id: None,
+                    input_key: "include_hidden".to_owned(),
+                    input_type: "boolean".to_owned(),
+                    is_required: true,
+                    is_secret: false,
+                    default_value: None,
+                    branch_name: None,
+                    description: None,
+                    created_at: None,
+                    updated_at: None,
+                },
+                FlowInputSpec {
+                    id: None,
+                    flow_id: None,
+                    input_key: "otp_code".to_owned(),
+                    input_type: "string".to_owned(),
+                    is_required: true,
+                    is_secret: true,
+                    default_value: None,
+                    branch_name: Some("otp".to_owned()),
+                    description: None,
+                    created_at: None,
+                    updated_at: None,
+                },
+            ],
+        })
+        .await
+        .expect("create files flow");
+
+    let mail_flow = flows
+        .create_flow(&CreateFlowRequest {
+            user_uuid_id: Some("u-1".to_owned()),
+            slug: Some("draft-mail".to_owned()),
+            name: "Draft Mail".to_owned(),
+            description: None,
+            package_name: "com.example.mail".to_owned(),
+            allow_dangerous_actions: false,
+            config: json!({}),
+            steps: vec![
+                CreateFlowStepRequest {
+                    step_order: Some(1),
+                    name: "enter_recipient".to_owned(),
+                    shared_step_id: None,
+                    child_flow_id: None,
+                    action_type: "type_text".to_owned(),
+                    selector: json!({ "id": "to_field" }),
+                    params: json!({ "text": "{{recipient}}" }),
+                    expected_screen_id: None,
+                    timeout_ms: 500,
+                    max_retries: 0,
+                    is_dangerous: false,
+                    repeatable: true,
+                },
+                CreateFlowStepRequest {
+                    step_order: Some(2),
+                    name: "enter_subject".to_owned(),
+                    shared_step_id: None,
+                    child_flow_id: None,
+                    action_type: "type_text".to_owned(),
+                    selector: json!({ "id": "subject_field" }),
+                    params: json!({ "text": "{{subject}}" }),
+                    expected_screen_id: None,
+                    timeout_ms: 500,
+                    max_retries: 0,
+                    is_dangerous: false,
+                    repeatable: true,
+                },
+            ],
+            inputs: vec![
+                FlowInputSpec {
+                    id: None,
+                    flow_id: None,
+                    input_key: "recipient".to_owned(),
+                    input_type: "string".to_owned(),
+                    is_required: true,
+                    is_secret: false,
+                    default_value: None,
+                    branch_name: None,
+                    description: None,
+                    created_at: None,
+                    updated_at: None,
+                },
+                FlowInputSpec {
+                    id: None,
+                    flow_id: None,
+                    input_key: "subject".to_owned(),
+                    input_type: "string".to_owned(),
+                    is_required: true,
+                    is_secret: false,
+                    default_value: None,
+                    branch_name: None,
+                    description: None,
+                    created_at: None,
+                    updated_at: None,
+                },
+            ],
+        })
+        .await
+        .expect("create mail flow");
+
+    // 1. Missing required branch input rejects BEFORE touching device
+    let spy = SpyDeviceDriver {
+        action_calls: AtomicUsize::new(0),
+        active_app: Mutex::new(None),
+        fail_second_app_switch: false,
+        step_fail_on_call: None,
+    };
+    let err = flows
+        .execute_flow(
+            &files_flow.id,
+            &ExecuteFlowRequest {
+                device_id: "dev-1".to_owned(),
+                run_id: None,
+                user_uuid_id: None,
+                inputs: json!({ "filename": "report.pdf", "include_hidden": false }),
+                active_branches: Some(vec!["otp".to_owned()]),
+                app_version: None,
+                android_version: None,
+                step_simulations: vec![],
+            },
+            &spy,
+        )
+        .await
+        .expect_err("missing branch input must fail");
+    assert!(matches!(err, FlowError::MissingRequiredInputs { .. }));
+    assert_eq!(spy.action_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Boolean `false` is valid when otp branch is not active
+    let ok_res = flows
+        .execute_flow(
+            &files_flow.id,
+            &ExecuteFlowRequest {
+                device_id: "dev-1".to_owned(),
+                run_id: None,
+                user_uuid_id: None,
+                inputs: json!({ "filename": "report.pdf", "include_hidden": false }),
+                active_branches: Some(vec!["standard".to_owned()]),
+                app_version: Some("1.0".to_owned()),
+                android_version: Some("14".to_owned()),
+                step_simulations: vec![],
+            },
+            &spy,
+        )
+        .await
+        .expect("false is valid boolean input");
+    assert_eq!(ok_res.status, "completed");
+    assert_eq!(ok_res.completed_steps.len(), 1);
+
+    // 3. Cross-app composition failing on step 3 preserves completed steps 1 & 2 under one run_id
+    let spy_partial = SpyDeviceDriver {
+        action_calls: AtomicUsize::new(0),
+        active_app: Mutex::new(None),
+        fail_second_app_switch: false,
+        step_fail_on_call: Some(3),
+    };
+    let compose_res = flows
+        .execute_composed_flows(
+            &ComposeRunRequest {
+                device_id: "dev-1".to_owned(),
+                run_id: Some("composed-run-1".to_owned()),
+                user_uuid_id: Some("u-1".to_owned()),
+                flows: vec![
+                    ComposeFlowItem {
+                        flow_id: files_flow.id.clone(),
+                        inputs: json!({ "filename": "report.pdf", "include_hidden": false }),
+                        active_branches: Some(vec!["standard".to_owned()]),
+                    },
+                    ComposeFlowItem {
+                        flow_id: mail_flow.id.clone(),
+                        inputs: json!({ "recipient": "ops@asodya.com", "subject": "Report" }),
+                        active_branches: None,
+                    },
+                ],
+                shared_inputs: json!({}),
+                stop_on_failure: true,
+                app_version: Some("1.0".to_owned()),
+                android_version: Some("14".to_owned()),
+                step_simulations: vec![],
+            },
+            &spy_partial,
+        )
+        .await
+        .expect("partial failure returns preserved completed work");
+    assert_eq!(compose_res.run_id, "composed-run-1");
+    assert_eq!(compose_res.status, "partial_failure");
+    assert_eq!(compose_res.completed_steps.len(), 2);
+    assert!(compose_res.failed_step.is_some());
+    assert_eq!(
+        compose_res.current_app_package.as_deref(),
+        Some("com.example.mail")
+    );
+    assert_eq!(
+        compose_res.current_child_flow_id.as_deref(),
+        Some(mail_flow.id.as_str())
+    );
+    assert_eq!(compose_res.current_step_order, Some(3));
+
+    // Verify app switch failure before child flow #2 preserves child flow #1 work
+    let spy_switch_fail = SpyDeviceDriver {
+        action_calls: AtomicUsize::new(0),
+        active_app: Mutex::new(None),
+        fail_second_app_switch: true,
+        step_fail_on_call: None,
+    };
+    let switch_fail_res = flows
+        .execute_composed_flows(
+            &ComposeRunRequest {
+                device_id: "dev-1".to_owned(),
+                run_id: Some("composed-run-2".to_owned()),
+                user_uuid_id: None,
+                flows: vec![
+                    ComposeFlowItem {
+                        flow_id: files_flow.id,
+                        inputs: json!({ "filename": "report.pdf", "include_hidden": false }),
+                        active_branches: Some(vec![]),
+                    },
+                    ComposeFlowItem {
+                        flow_id: mail_flow.id,
+                        inputs: json!({ "recipient": "ops@asodya.com", "subject": "Report" }),
+                        active_branches: None,
+                    },
+                ],
+                shared_inputs: json!({}),
+                stop_on_failure: true,
+                app_version: None,
+                android_version: None,
+                step_simulations: vec![],
+            },
+            &spy_switch_fail,
+        )
+        .await
+        .expect("app switch verification failure");
+    assert_eq!(switch_fail_res.status, "partial_failure");
+    assert_eq!(switch_fail_res.completed_steps.len(), 1);
+    assert_eq!(
+        switch_fail_res
+            .failed_step
+            .as_ref()
+            .and_then(|s| s.error_code.as_deref()),
+        Some("app_switch_verification_failed")
+    );
+
+    // Verify DB persisted run_steps under one run_id
+    let sqlite = db.as_sqlite().expect("sqlite");
+    let count: i64 = sqlx::query("SELECT COUNT(*) as cnt FROM run_steps WHERE run_id = ?")
+        .bind("composed-run-1")
+        .fetch_one(sqlite)
+        .await
+        .expect("count run steps")
+        .try_get("cnt")
+        .expect("cnt");
+    assert_eq!(count, 3);
+
+    db.close().await;
+}
+
+struct DelayedScreenDriver {
+    polls: AtomicUsize,
+    match_on_poll: usize,
+    snapshot: ScreenSnapshot,
+}
+
+impl DeviceDriver for DelayedScreenDriver {
+    fn execute_action<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _package_name: &'a str,
+        _action_type: &'a str,
+        _selector: &'a Value,
+        _params: &'a Value,
+    ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
+        Box::pin(async move {
+            Ok(DriverActionAck {
+                duration_ms: 5,
+                recovery_ms: 0,
+                immediate_screen: None,
+            })
+        })
+    }
+
+    fn capture_screen<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _expected_package: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<ScreenSnapshot>, DriverError>> {
+        Box::pin(async move {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= self.match_on_poll {
+                Ok(Some(self.snapshot.clone()))
+            } else {
+                Ok(None)
+            }
+        })
+    }
+
+    fn current_app_package<'a>(
+        &'a self,
+        _device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, DriverError>> {
+        Box::pin(async move { Ok(Some(self.snapshot.package_name.clone())) })
+    }
+
+    fn launch_app<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _package_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn bounded_wait_returns_immediately_when_expected_screen_appears() {
+    let (_tmp, db, _settings) = setup_test_db().await;
+    let recording = RecordingService::new(db.clone());
+    let target = search_results_snapshot("Rust", vec!["Result"]);
+    let expected = recording
+        .upsert_screen(&target, None, Utc::now())
+        .await
+        .expect("upsert screen");
+
+    let driver = DelayedScreenDriver {
+        polls: AtomicUsize::new(0),
+        match_on_poll: 2,
+        snapshot: target,
+    };
+
+    let t0 = Instant::now();
+    let outcome =
+        wait_for_expected_screen(&driver, "dev-1", "com.example.shop", &expected, 1500, 10).await;
+    let elapsed = t0.elapsed();
+
+    assert!(elapsed < Duration::from_millis(500));
+    match outcome {
+        WaitScreenOutcome::Matched { polls, .. } => assert_eq!(polls, 2),
+        other => panic!("expected Matched, got {other:?}"),
+    }
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
+    let (_tmp, db, settings) = setup_test_db().await;
+    let system = SystemService::new(settings, db.clone(), RemoteClients::default());
+    let app = build_router(AppState::new(system, LogHub::new()));
+
+    // 1. Create shared step
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/steps")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Open Search",
+                        "package_name": "com.example.shop",
+                        "action_type": "tap",
+                        "selector": { "id": "search_btn" }
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let step_body = read_json(res).await;
+    assert_eq!(step_body["message"]["code"], "shared_step_created");
+    let shared_step_id = step_body["data"]["id"].as_str().expect("id").to_owned();
+
+    // 2. Record observation & create flow referencing shared step
+    let home = home_snapshot();
+    let search = search_results_snapshot("Rust", vec!["Rust"]);
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/observations/record")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "package_name": "com.example.shop",
+                        "app_version": "1.0.0",
+                        "android_version": "14",
+                        "device_id": "dev-1",
+                        "from_screen": home,
+                        "to_screen": search,
+                        "action_type": "tap",
+                        "selector": { "id": "search_btn" },
+                        "outcome_kind": "confirmed_arrival",
+                        "duration_ms": 320
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let obs_body = read_json(res).await;
+    let from_id = obs_body["data"]["from_screen"]["id"]
+        .as_str()
+        .expect("from_id")
+        .to_owned();
+    let to_id = obs_body["data"]["to_screen"]["id"]
+        .as_str()
+        .expect("to_id")
+        .to_owned();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/flows")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Search Product",
+                        "package_name": "com.example.shop",
+                        "steps": [{
+                            "name": "open_search_step",
+                            "shared_step_id": shared_step_id,
+                            "action_type": "",
+                            "expected_screen_id": to_id
+                        }],
+                        "inputs": [{
+                            "input_key": "query",
+                            "input_type": "string",
+                            "is_required": true
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let flow_body = read_json(res).await;
+    let flow_id = flow_body["data"]["id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+    assert_eq!(flow_body["data"]["steps"][0]["action_type"], "tap");
+
+    // 3. Deterministic lookup GET /flows?app_package=...&q=...
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/flows?app_package=com.example.shop&q=Search")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let list_body = read_json(res).await;
+    assert_eq!(list_body["data"].as_array().expect("arr").len(), 1);
+
+    // 4. Reject missing input over HTTP with 422 Option 2 envelope
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/flows/{flow_id}/execute"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "device_id": "dev-1", "inputs": {} }).to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_body = read_json(res).await;
+    assert_eq!(err_body["message"]["code"], "missing_required_inputs");
+
+    // 5. Execute flow in single HTTP request with valid inputs
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/flows/{flow_id}/execute"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "device_id": "dev-1",
+                        "inputs": { "query": "Rust" },
+                        "step_simulations": [{
+                            "observed_screen": search_results_snapshot("Rust", vec!["Rust"])
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let exec_body = read_json(res).await;
+    assert_eq!(exec_body["data"]["status"], "completed");
+    assert_eq!(
+        exec_body["data"]["completed_steps"][0]["outcome_kind"],
+        "confirmed_arrival"
+    );
+
+    // 6. Delete flow -> shared step & transition history remain intact!
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/flows/{flow_id}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/steps/{shared_step_id}"))
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/transitions?app_package=com.example.shop")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let trans_body = read_json(res).await;
+    assert!(!trans_body["data"].as_array().expect("arr").is_empty());
+
+    // 7. POST /routes/plan, POST /routes/navigate, POST /routes/benchmark, POST /devices/{id}/actions
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/routes/plan")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "app_package": "com.example.shop",
+                        "current_screen_id": from_id,
+                        "destination_screen_id": to_id
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let plan_body = read_json(res).await;
+    assert_eq!(plan_body["data"]["planner_version"], "weighted-dijkstra-v1");
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/routes/navigate")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "device_id": "dev-1",
+                        "app_package": "com.example.shop",
+                        "current_screen_id": from_id,
+                        "destination_screen_id": to_id,
+                        "step_simulations": [{
+                            "observed_screen": search_results_snapshot("Rust", vec![])
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let nav_body = read_json(res).await;
+    assert_eq!(nav_body["data"]["status"], "completed");
+    assert_eq!(nav_body["data"]["planner_version"], "weighted-dijkstra-v1");
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/routes/benchmark")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let bench_body = read_json(res).await;
+    assert_eq!(bench_body["data"]["weighted_wins_on_median_ms"], true);
+    assert_eq!(bench_body["data"]["weighted_wins_on_p95_ms"], true);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/devices/dev-1/recorded-actions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "app_package": "com.example.shop",
+                        "action_type": "tap",
+                        "selector": { "id": "search_btn" }
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let act_body = read_json(res).await;
+    assert_eq!(
+        act_body["data"]["step_outcome"]["outcome_kind"],
+        "command_sent"
+    );
+
+    // 8. POST /flows/compose/plan and POST /flows/execute
+    let compose_flow = serde_json::from_value::<Value>(json!({
+        "name": "Compose Target",
+        "package_name": "com.example.mail",
+        "steps": [{
+            "name": "compose_step",
+            "action_type": "type_text",
+            "params": { "body": "{{body}}" }
+        }],
+        "inputs": [{
+            "input_key": "body",
+            "input_type": "string",
+            "is_required": true
+        }]
+    }))
+    .expect("json");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/flows")
+                .header("content-type", "application/json")
+                .body(Body::from(compose_flow.to_string()))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let cflow_id = read_json(res).await["data"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/flows/compose/plan")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "device_id": "dev-1",
+                        "flows": [{
+                            "flow_id": cflow_id,
+                            "inputs": { "body": "hello" }
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/flows/execute")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "device_id": "dev-1",
+                        "flows": [{
+                            "flow_id": cflow_id,
+                            "inputs": { "body": "hello" }
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_json(res).await["data"]["status"], "completed");
+
+    db.close().await;
+}
