@@ -1981,11 +1981,12 @@ async fn couchdb_real_document_store_ensure_put_get_delete_roundtrip() {
         .expect("doc exists");
     assert_eq!(fetched["step"], 2);
 
-    let mirror_res = client
-        .mirror_observation_document("eng-1", "obs-99", &json!({"ok": true}))
+    let (mirror_doc_id, mirror_rev) = client
+        .mirror_observation_document("eng-1", "obs-99", "1.0.0", &json!({"ok": true}))
         .await
         .expect("mirror obs");
-    assert_eq!(mirror_res["ok"], true);
+    assert_eq!(mirror_doc_id, "observation:eng-1:obs-99:v1.0.0");
+    assert!(!mirror_rev.is_empty());
 
     client
         .delete_document("obs/1", &rev2)

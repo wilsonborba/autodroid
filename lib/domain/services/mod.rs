@@ -4,6 +4,7 @@ pub mod flows;
 pub mod planner;
 pub mod queue;
 pub mod recording;
+pub mod schema_guardrail;
 
 pub use cloud::{CloudService, CloudServiceError, LocalCloudService};
 pub use flows::{
@@ -19,6 +20,11 @@ pub use planner::{
 pub use recording::{
     RecordingError, RecordingService, compute_next_ewma, compute_screen_fingerprint, match_screen,
     parse_elements_from_xml, redact_json_value, redact_snapshot, redact_text_preserving_lines,
+};
+pub use schema_guardrail::{
+    GuardrailError, OBSERVATION_DOC_TYPE, SchemaRegistry, SchemaStatus, SchemaVersionRecord,
+    StoredObservationRef, ValidationIssue, store_validated_observation_in_couchdb,
+    store_validated_observation_with_ref_writer, validate_document,
 };
 use serde_json::{Value, json};
 

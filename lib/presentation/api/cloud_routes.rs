@@ -6,6 +6,7 @@ use axum::routing::{get, patch, post, put};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::core::logs::{self, Redactor};
 use crate::core::response::{ApiError, ApiResponse};
 use crate::core::utils::extract_user_uuid;
 use crate::domain::models::{
@@ -18,7 +19,7 @@ use crate::domain::models::{
     EnrollEngineRequest, EnrollEngineResponse, HeartbeatResponseData, QueueControlResponse,
     RunControlResponse, RunCreatedResponse, UpdateDeviceGroupRequest,
 };
-use crate::domain::services::CloudService;
+use crate::domain::services::{CloudService, store_validated_observation_in_couchdb};
 use crate::presentation::api::{AppState, base_routes, fallback_not_found};
 
 pub fn router(state: AppState) -> Router {
@@ -738,19 +739,35 @@ async fn engine_heartbeat_handler(
     if let Some(couch) = state.system.remote().couchdb.clone()
         && !mirror_observations.is_empty()
     {
-        let eng_id = engine_id.clone();
-        tokio::spawn(async move {
-            for (idx, obs) in mirror_observations.iter().take(20).enumerate() {
-                let doc_id = obs
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| format!("idx-{idx}"));
-                let _ = couch
-                    .mirror_observation_document(&eng_id, &doc_id, obs)
-                    .await;
+        let redactor = Redactor::from_settings(state.system.settings());
+        for (idx, obs) in mirror_observations.iter().take(20).enumerate() {
+            let obs_id = obs
+                .get("id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("idx-{idx}"));
+            if let Err(err) = store_validated_observation_in_couchdb(
+                state.system.db(),
+                &couch,
+                &engine_id,
+                &obs_id,
+                obs,
+            )
+            .await
+            {
+                let safe_reason = redactor.clean(&err.to_string());
+                logs::error(
+                    "cloud.couchdb_guardrail",
+                    &format!(
+                        "Observation '{obs_id}' for engine '{engine_id}' rejected or failed CouchDB guardrail: {safe_reason}"
+                    ),
+                );
+                return Err(
+                    ApiError::new(err.status_code(), err.error_code(), safe_reason)
+                        .with_details(err.details()),
+                );
             }
-        });
+        }
     }
 
     Ok(ApiResponse::ok(
