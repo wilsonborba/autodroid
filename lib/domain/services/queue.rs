@@ -10,12 +10,16 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use sqlx::postgres::PgRow;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{PgPool, Row, SqlitePool};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row, Sqlite, SqlitePool};
 use thiserror::Error;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::core::logs::Redactor;
+use crate::core::logs::{self, Redactor};
 use crate::dal::DbPool;
+use crate::dal::local::adb::AdbAction;
+use crate::domain::models::device::DeviceActionRequest;
+use crate::domain::models::flow::ScreenSnapshot;
 use crate::domain::models::queue::{
     AccountCheckSpec, AllocationMode, AnswerDecisionRequest, AnswerDecisionResult,
     CreateDecisionRequest, CreateInputSetRequest, DEFAULT_RUN_PRIORITY, DecisionOption,
@@ -25,6 +29,10 @@ use crate::domain::models::queue::{
     ResumeContextPlan, ResumeRunRequest, ResumeRunResult, ResumeTargetStatus, Run, RunDetail,
     RunEvent, RunProgress, RunStatus, RunStep, StepOutcomeKind, SubmitFeedbackRequest,
     SubmitRunRequest, UpdateInputSetRequest,
+};
+use crate::domain::services::devices::DeviceService;
+use crate::domain::services::recording::{
+    RecordingService, compute_screen_fingerprint, match_screen, parse_elements_from_xml,
 };
 
 const MAX_FEEDBACK_CATEGORY_LEN: usize = 64;
@@ -690,6 +698,10 @@ fn extract_package_name(screen: Option<&Value>) -> Option<String> {
 
 fn verify_account_condition(spec: &AccountCheckSpec, req: &ResumeRunRequest) -> Result<(), String> {
     let screen_obj = req.observed_screen.as_ref().and_then(|v| v.as_object());
+    let ui_text = screen_obj
+        .and_then(|m| m.get("ui_text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
 
     let obs_account = req.observed_account_id.as_deref().or_else(|| {
         screen_obj
@@ -708,19 +720,26 @@ fn verify_account_condition(spec: &AccountCheckSpec, req: &ResumeRunRequest) -> 
     });
     let obs_screen_id = extract_screen_id(req.observed_screen.as_ref());
 
-    if let Some(expected) = spec.expected_account_id.as_deref()
-        && obs_account != Some(expected)
-    {
-        return Err(format!(
-            "expected account_id '{expected}' does not match observed account"
-        ));
+    if let Some(expected) = spec.expected_account_id.as_deref() {
+        let matched =
+            obs_account == Some(expected) || (!ui_text.is_empty() && ui_text.contains(expected));
+        if !matched {
+            return Err(format!(
+                "expected account_id '{expected}' does not match observed account"
+            ));
+        }
     }
-    if let Some(expected) = spec.expected_handle.as_deref()
-        && obs_handle != Some(expected)
-    {
-        return Err(format!(
-            "expected handle '{expected}' does not match observed handle"
-        ));
+    if let Some(expected) = spec.expected_handle.as_deref() {
+        let matched = obs_handle == Some(expected)
+            || (!ui_text.is_empty()
+                && ui_text
+                    .to_ascii_lowercase()
+                    .contains(&expected.to_ascii_lowercase()));
+        if !matched {
+            return Err(format!(
+                "expected handle '{expected}' does not match observed handle"
+            ));
+        }
     }
     if let Some(expected) = spec.expected_email_hash.as_deref()
         && obs_email_hash != Some(expected)
@@ -756,6 +775,32 @@ struct FlowInputDef {
     is_required: bool,
     is_secret: bool,
     default_value: Option<Value>,
+    branch_name: Option<String>,
+}
+
+fn branch_input_applies(
+    branch_name: Option<&str>,
+    flow_config: &Value,
+    merged: &Map<String, Value>,
+) -> bool {
+    let Some(branch) = branch_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let Some(active) = merged.get("active_branches").and_then(Value::as_array) {
+        return active.iter().any(|v| v.as_str() == Some(branch));
+    }
+    if let Some(branches) = flow_config.get("branches").and_then(Value::as_array) {
+        for b in branches {
+            if b.get("name").and_then(Value::as_str) == Some(branch)
+                && let Some(when_obj) = b.get("when").and_then(Value::as_object)
+            {
+                return when_obj
+                    .iter()
+                    .all(|(k, expected)| merged.get(k).is_some_and(|actual| actual == expected));
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -825,6 +870,9 @@ fn validate_merged_inputs(
 
     // Apply explicit flow_input defaults only when caller did not provide the key.
     for def in defs {
+        if !branch_input_applies(def.branch_name.as_deref(), flow_config, merged) {
+            continue;
+        }
         if !merged.contains_key(&def.input_key)
             && let Some(default_val) = &def.default_value
         {
@@ -834,6 +882,9 @@ fn validate_merged_inputs(
 
     // Validate defined inputs (required and types). Explicit `false` is valid.
     for def in defs {
+        if !branch_input_applies(def.branch_name.as_deref(), flow_config, merged) {
+            continue;
+        }
         let value = merged.get(&def.input_key);
         if def.is_required && !value_is_present(value) {
             missing_inputs.push(def.input_key.clone());
@@ -892,6 +943,8 @@ fn validate_merged_inputs(
 pub struct QueueService {
     db: DbPool,
     redactor: Redactor,
+    devices: Option<DeviceService>,
+    event_tx: Option<broadcast::Sender<Value>>,
 }
 
 impl QueueService {
@@ -899,11 +952,28 @@ impl QueueService {
         Self {
             db,
             redactor: Redactor::default(),
+            devices: None,
+            event_tx: None,
         }
     }
 
     pub fn with_redactor(db: DbPool, redactor: Redactor) -> Self {
-        Self { db, redactor }
+        Self {
+            db,
+            redactor,
+            devices: None,
+            event_tx: None,
+        }
+    }
+
+    pub fn with_devices(mut self, devices: DeviceService) -> Self {
+        self.devices = Some(devices);
+        self
+    }
+
+    pub fn with_events(mut self, event_tx: broadcast::Sender<Value>) -> Self {
+        self.event_tx = Some(event_tx);
+        self
     }
 
     pub fn db(&self) -> &DbPool {
@@ -1356,7 +1426,7 @@ impl QueueService {
         match &self.db {
             DbPool::Sqlite(pool) => {
                 let rows = sqlx::query(
-                    "SELECT input_key, input_type, is_required, is_secret, default_value_json \
+                    "SELECT input_key, input_type, is_required, is_secret, default_value_json, branch_name \
                      FROM flow_inputs WHERE flow_id = ?",
                 )
                 .bind(flow_id)
@@ -1371,13 +1441,14 @@ impl QueueService {
                         is_required: row.try_get::<i64, _>("is_required")? != 0,
                         is_secret: row.try_get::<i64, _>("is_secret")? != 0,
                         default_value: default_raw.and_then(|s| serde_json::from_str(&s).ok()),
+                        branch_name: row.try_get("branch_name")?,
                     });
                 }
                 Ok(defs)
             }
             DbPool::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT input_key, input_type, is_required, is_secret, default_value_json \
+                    "SELECT input_key, input_type, is_required, is_secret, default_value_json, branch_name \
                      FROM flow_inputs WHERE flow_id = $1",
                 )
                 .bind(flow_id)
@@ -1391,6 +1462,7 @@ impl QueueService {
                         is_required: row.try_get("is_required")?,
                         is_secret: row.try_get("is_secret")?,
                         default_value: row.try_get("default_value_json")?,
+                        branch_name: row.try_get("branch_name")?,
                     });
                 }
                 Ok(defs)
@@ -1499,55 +1571,60 @@ impl QueueService {
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let offset = query.offset.unwrap_or(0).max(0);
 
-        let all_runs: Vec<Run> = match &self.db {
+        match &self.db {
             DbPool::Sqlite(pool) => {
-                let sql = format!(
-                    "SELECT {} FROM runs ORDER BY priority DESC, created_at ASC, rowid ASC",
+                let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new(format!(
+                    "SELECT {} FROM runs WHERE 1=1",
                     run_select_cols_sqlite()
-                );
-                let rows = sqlx::query(&sql).fetch_all(pool).await?;
-                rows.iter()
-                    .map(run_from_sqlite_row)
-                    .collect::<Result<Vec<_>, _>>()?
+                ));
+                if let Some(ref s) = query.status {
+                    qb.push(" AND status = ").push_bind(s);
+                }
+                if let Some(ref d) = query.device_id {
+                    qb.push(" AND (device_id = ")
+                        .push_bind(d)
+                        .push(" OR reserved_device_id = ")
+                        .push_bind(d)
+                        .push(")");
+                }
+                if let Some(ref f) = query.flow_id {
+                    qb.push(" AND flow_id = ").push_bind(f);
+                }
+                qb.push(" ORDER BY priority DESC, created_at ASC, rowid ASC LIMIT ")
+                    .push_bind(limit)
+                    .push(" OFFSET ")
+                    .push_bind(offset);
+
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(run_from_sqlite_row).collect()
             }
             DbPool::Postgres(pool) => {
-                let sql = format!(
-                    "SELECT {} FROM runs ORDER BY priority DESC, created_at ASC, id ASC",
+                let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(format!(
+                    "SELECT {} FROM runs WHERE 1=1",
                     run_select_cols_sqlite()
-                );
-                let rows = sqlx::query(&sql).fetch_all(pool).await?;
-                rows.iter()
-                    .map(run_from_pg_row)
-                    .collect::<Result<Vec<_>, _>>()?
+                ));
+                if let Some(ref s) = query.status {
+                    qb.push(" AND status = ").push_bind(s);
+                }
+                if let Some(ref d) = query.device_id {
+                    qb.push(" AND (device_id = ")
+                        .push_bind(d)
+                        .push(" OR reserved_device_id = ")
+                        .push_bind(d)
+                        .push(")");
+                }
+                if let Some(ref f) = query.flow_id {
+                    qb.push(" AND flow_id = ").push_bind(f);
+                }
+                qb.push(" ORDER BY priority DESC, created_at ASC, id ASC LIMIT ")
+                    .push_bind(limit)
+                    .push(" OFFSET ")
+                    .push_bind(offset);
+
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(run_from_pg_row).collect()
             }
-        };
-
-        let filtered = all_runs
-            .into_iter()
-            .filter(|run| {
-                if let Some(ref s) = query.status
-                    && run.status.as_str() != s.as_str()
-                {
-                    return false;
-                }
-                if let Some(ref d) = query.device_id
-                    && run.device_id.as_deref() != Some(d.as_str())
-                    && run.reserved_device_id.as_deref() != Some(d.as_str())
-                {
-                    return false;
-                }
-                if let Some(ref f) = query.flow_id
-                    && run.flow_id.as_deref() != Some(f.as_str())
-                {
-                    return false;
-                }
-                true
-            })
-            .skip(offset as usize)
-            .take(limit as usize)
-            .collect();
-
-        Ok(filtered)
+        }
     }
 
     pub async fn get_run_steps(&self, run_id: &str) -> Result<Vec<RunStep>, QueueError> {
@@ -1714,13 +1791,24 @@ impl QueueService {
         worker_id: &str,
         group_ids: &[String],
     ) -> Result<Option<Run>, QueueError> {
+        self.claim_next_run_with_policy(device_id, worker_id, group_ids, true)
+            .await
+    }
+
+    pub async fn claim_next_run_with_policy(
+        &self,
+        device_id: &str,
+        worker_id: &str,
+        group_ids: &[String],
+        allow_unpinned: bool,
+    ) -> Result<Option<Run>, QueueError> {
         match &self.db {
             DbPool::Sqlite(pool) => {
-                self.claim_next_run_sqlite(pool, device_id, worker_id, group_ids)
+                self.claim_next_run_sqlite(pool, device_id, worker_id, group_ids, allow_unpinned)
                     .await
             }
             DbPool::Postgres(pool) => {
-                self.claim_next_run_pg(pool, device_id, worker_id, group_ids)
+                self.claim_next_run_pg(pool, device_id, worker_id, group_ids, allow_unpinned)
                     .await
             }
         }
@@ -1732,6 +1820,7 @@ impl QueueService {
         device_id: &str,
         worker_id: &str,
         group_ids: &[String],
+        allow_unpinned: bool,
     ) -> Result<Option<Run>, QueueError> {
         for attempt in 0..12u32 {
             let mut conn = pool.acquire().await?;
@@ -1780,7 +1869,10 @@ impl QueueService {
                 let mut candidate_id = None;
                 for row in &rows {
                     let run = run_from_sqlite_row(row)?;
-                    if is_run_eligible_for_device(&run, device_id, group_ids, now) {
+                    let pinned_to_device = run.device_id.as_deref() == Some(device_id);
+                    if (allow_unpinned || pinned_to_device)
+                        && is_run_eligible_for_device(&run, device_id, group_ids, now)
+                    {
                         candidate_id = Some(run.id);
                         break;
                     }
@@ -1854,6 +1946,7 @@ impl QueueService {
         device_id: &str,
         worker_id: &str,
         group_ids: &[String],
+        allow_unpinned: bool,
     ) -> Result<Option<Run>, QueueError> {
         let mut tx = pool.begin().await?;
 
@@ -1895,7 +1988,10 @@ impl QueueService {
         let mut candidate_id = None;
         for row in &rows {
             let run = run_from_pg_row(row)?;
-            if is_run_eligible_for_device(&run, device_id, group_ids, now) {
+            let pinned_to_device = run.device_id.as_deref() == Some(device_id);
+            if (allow_unpinned || pinned_to_device)
+                && is_run_eligible_for_device(&run, device_id, group_ids, now)
+            {
                 candidate_id = Some(run.id);
                 break;
             }
@@ -1968,8 +2064,42 @@ impl QueueService {
         Ok(())
     }
 
-    // -------------------------------------------------------------------------
-    // Immediate durable step intent & outcome tracking (A5.2)
+    pub async fn update_run_execution_context(
+        &self,
+        run_id: &str,
+        current_app: Option<&str>,
+        current_child_flow_id: Option<&str>,
+    ) -> Result<(), QueueError> {
+        let now = now_utc();
+        let now_s = fmt_ts(now);
+        match &self.db {
+            DbPool::Sqlite(pool) => {
+                sqlx::query(
+                    "UPDATE runs SET current_app = COALESCE(?, current_app), \
+                     current_child_flow_id = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(current_app)
+                .bind(current_child_flow_id)
+                .bind(&now_s)
+                .bind(run_id)
+                .execute(pool)
+                .await?;
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE runs SET current_app = COALESCE($1, current_app), \
+                     current_child_flow_id = $2, updated_at = $3 WHERE id = $4",
+                )
+                .bind(current_app)
+                .bind(current_child_flow_id)
+                .bind(now)
+                .bind(run_id)
+                .execute(pool)
+                .await?;
+            }
+        }
+        Ok(())
+    }
     // -------------------------------------------------------------------------
 
     pub async fn record_step_intent(
@@ -1983,6 +2113,7 @@ impl QueueService {
         let now_s = fmt_ts(now);
         let attempt = req.attempt.max(1);
         let device_id = req.device_id.or(run.device_id);
+        let safe_intent = redact_feedback_value(&req.intent, &self.redactor, &mut Vec::new(), "");
 
         match &self.db {
             DbPool::Sqlite(pool) => {
@@ -1998,7 +2129,7 @@ impl QueueService {
                 .bind(req.step_order)
                 .bind(&req.step_name)
                 .bind(attempt)
-                .bind(req.intent.to_string())
+                .bind(safe_intent.to_string())
                 .bind(i64::from(req.repeatable))
                 .bind(&device_id)
                 .bind(&now_s)
@@ -2030,7 +2161,7 @@ impl QueueService {
                 .bind(req.step_order as i32)
                 .bind(&req.step_name)
                 .bind(attempt as i32)
-                .bind(&req.intent)
+                .bind(&safe_intent)
                 .bind(req.repeatable)
                 .bind(&device_id)
                 .bind(now)
@@ -2058,7 +2189,7 @@ impl QueueService {
                 "step_order": req.step_order,
                 "attempt": attempt,
                 "repeatable": req.repeatable,
-                "intent": req.intent,
+                "intent": safe_intent,
             }),
         )
         .await?;
@@ -2908,44 +3039,36 @@ impl QueueService {
         query: ListDecisionsQuery,
     ) -> Result<Vec<PendingDecision>, QueueError> {
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
-        let all: Vec<PendingDecision> = match &self.db {
+        match &self.db {
             DbPool::Sqlite(pool) => {
-                let rows =
-                    sqlx::query("SELECT * FROM pending_decisions ORDER BY created_at ASC, id ASC")
-                        .fetch_all(pool)
-                        .await?;
-                rows.iter()
-                    .map(decision_from_sqlite_row)
-                    .collect::<Result<Vec<_>, _>>()?
+                let mut qb: QueryBuilder<'_, Sqlite> =
+                    QueryBuilder::new("SELECT * FROM pending_decisions WHERE 1=1");
+                if let Some(ref s) = query.status {
+                    qb.push(" AND status = ").push_bind(s);
+                }
+                if let Some(ref r) = query.run_id {
+                    qb.push(" AND run_id = ").push_bind(r);
+                }
+                qb.push(" ORDER BY created_at ASC, rowid ASC LIMIT ")
+                    .push_bind(limit);
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(decision_from_sqlite_row).collect()
             }
             DbPool::Postgres(pool) => {
-                let rows =
-                    sqlx::query("SELECT * FROM pending_decisions ORDER BY created_at ASC, id ASC")
-                        .fetch_all(pool)
-                        .await?;
-                rows.iter()
-                    .map(decision_from_pg_row)
-                    .collect::<Result<Vec<_>, _>>()?
+                let mut qb: QueryBuilder<'_, Postgres> =
+                    QueryBuilder::new("SELECT * FROM pending_decisions WHERE 1=1");
+                if let Some(ref s) = query.status {
+                    qb.push(" AND status = ").push_bind(s);
+                }
+                if let Some(ref r) = query.run_id {
+                    qb.push(" AND run_id = ").push_bind(r);
+                }
+                qb.push(" ORDER BY created_at ASC, id ASC LIMIT ")
+                    .push_bind(limit);
+                let rows = qb.build().fetch_all(pool).await?;
+                rows.iter().map(decision_from_pg_row).collect()
             }
-        };
-
-        Ok(all
-            .into_iter()
-            .filter(|d| {
-                if let Some(ref s) = query.status
-                    && d.status != *s
-                {
-                    return false;
-                }
-                if let Some(ref r) = query.run_id
-                    && d.run_id != *r
-                {
-                    return false;
-                }
-                true
-            })
-            .take(limit as usize)
-            .collect())
+        }
     }
 
     pub async fn get_decision(&self, decision_id: &str) -> Result<PendingDecision, QueueError> {
@@ -3027,7 +3150,18 @@ impl QueueService {
             ));
         }
 
-        let resume_context = if req.observed_screen.is_some() || req.target_gone == Some(true) {
+        let mut req = req;
+        let run = self.get_run(run_id).await?;
+        if req.observed_screen.is_none()
+            && let Some(live) = self.observe_device_context(&run).await
+        {
+            req.observed_screen = Some(live.observed_screen);
+        }
+
+        let mut resume_context = if req.observed_screen.is_some()
+            || decision.target_context.is_some()
+            || req.target_gone == Some(true)
+        {
             Some(
                 self.restore_context_on_resume(
                     run_id,
@@ -3040,6 +3174,15 @@ impl QueueService {
         } else {
             None
         };
+
+        if let Some(ref mut plan) = resume_context
+            && plan.status == ResumeTargetStatus::NeedsRestore
+            && !plan.restore_steps.is_empty()
+            && let Err(reason) = self.execute_restore_steps(&run, &plan.restore_steps).await
+        {
+            plan.status = ResumeTargetStatus::UnreachableTarget;
+            plan.reason = Some(reason);
+        }
 
         let now = now_utc();
         let now_s = fmt_ts(now);
@@ -3058,6 +3201,33 @@ impl QueueService {
         } else {
             "applied"
         };
+
+        // Record supplied decision answer into run.input_payload without altering saved flows.
+        let mut updated_payload = run.input_payload.clone();
+        if let Some(obj) = updated_payload.as_object_mut() {
+            let answers = obj
+                .entry("_decision_answers".to_owned())
+                .or_insert_with(|| json!({}));
+            if let Some(answers_obj) = answers.as_object_mut() {
+                answers_obj.insert(
+                    decision_id.to_owned(),
+                    json!({
+                        "selected_option": req.selected_option,
+                        "resolution_payload": req.resolution_payload,
+                        "answer_note": req.answer_note,
+                    }),
+                );
+            }
+            if let Some(res_obj) = req.resolution_payload.as_ref().and_then(|v| v.as_object()) {
+                for (k, v) in res_obj {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+            obj.insert(
+                "selected_option".to_owned(),
+                Value::String(req.selected_option.clone()),
+            );
+        }
 
         match &self.db {
             DbPool::Sqlite(pool) => {
@@ -3105,9 +3275,11 @@ impl QueueService {
                         "UPDATE runs SET status = 'queued', pause_reason = NULL, pause_requested = 0, \
                          reserved_device_id = NULL, reservation_expires_at = NULL, \
                          claimed_by_worker = NULL, claimed_at = NULL, \
+                         input_payload_json = ?, \
                          last_observed_screen_json = COALESCE(?, last_observed_screen_json), \
                          updated_at = ? WHERE id = ?",
                     )
+                    .bind(updated_payload.to_string())
                     .bind(req.observed_screen.as_ref().map(|v| v.to_string()))
                     .bind(&now_s)
                     .bind(run_id)
@@ -3159,9 +3331,11 @@ impl QueueService {
                         "UPDATE runs SET status = 'queued', pause_reason = NULL, pause_requested = FALSE, \
                          reserved_device_id = NULL, reservation_expires_at = NULL, \
                          claimed_by_worker = NULL, claimed_at = NULL, \
-                         last_observed_screen_json = COALESCE($1, last_observed_screen_json), \
-                         updated_at = $2 WHERE id = $3",
+                         input_payload_json = $1, \
+                         last_observed_screen_json = COALESCE($2, last_observed_screen_json), \
+                         updated_at = $3 WHERE id = $4",
                     )
+                    .bind(&updated_payload)
                     .bind(&req.observed_screen)
                     .bind(now)
                     .bind(run_id)
@@ -3493,7 +3667,7 @@ impl QueueService {
     pub async fn resume_run(
         &self,
         run_id: &str,
-        req: ResumeRunRequest,
+        mut req: ResumeRunRequest,
     ) -> Result<ResumeRunResult, QueueError> {
         let run = self.get_run(run_id).await?;
         if !run.status.can_resume() {
@@ -3511,6 +3685,19 @@ impl QueueService {
                 "Cannot resume run while queue-wide stop is active.",
                 None,
             ));
+        }
+
+        if self.devices.is_some()
+            && (req.observed_screen.is_none()
+                || (run.status == RunStatus::WaitingForSignIn && req.sign_in_detected.is_none()))
+            && let Some(live) = self.observe_device_context(&run).await
+        {
+            if req.sign_in_detected.is_none() && live.sign_in_detected {
+                req.sign_in_detected = Some(true);
+            }
+            if req.observed_screen.is_none() {
+                req.observed_screen = Some(live.observed_screen);
+            }
         }
 
         let mut verified_account: Option<bool> = None;
@@ -3584,6 +3771,13 @@ impl QueueService {
                 )
                 .await?;
             plan.verified_account = verified_account;
+            if plan.status == ResumeTargetStatus::NeedsRestore
+                && !plan.restore_steps.is_empty()
+                && let Err(reason) = self.execute_restore_steps(&run, &plan.restore_steps).await
+            {
+                plan.status = ResumeTargetStatus::UnreachableTarget;
+                plan.reason = Some(reason);
+            }
             if matches!(
                 plan.status,
                 ResumeTargetStatus::TargetGone | ResumeTargetStatus::UnreachableTarget
@@ -3874,6 +4068,8 @@ impl QueueService {
         let id = new_id();
         let now = now_utc();
         let now_s = fmt_ts(now);
+        let safe_message = redact_pii_string(message, &self.redactor);
+        let safe_payload = redact_feedback_value(&payload, &self.redactor, &mut Vec::new(), "");
 
         match &self.db {
             DbPool::Sqlite(pool) => {
@@ -3886,8 +4082,8 @@ impl QueueService {
                 .bind(run_step_id)
                 .bind(event_type)
                 .bind(severity)
-                .bind(message)
-                .bind(payload.to_string())
+                .bind(&safe_message)
+                .bind(safe_payload.to_string())
                 .bind(&now_s)
                 .execute(pool)
                 .await?;
@@ -3902,24 +4098,155 @@ impl QueueService {
                 .bind(run_step_id)
                 .bind(event_type)
                 .bind(severity)
-                .bind(message)
-                .bind(&payload)
+                .bind(&safe_message)
+                .bind(&safe_payload)
                 .bind(now)
                 .execute(pool)
                 .await?;
             }
         }
 
-        Ok(RunEvent {
+        let event = RunEvent {
             id,
             run_id: run_id.to_owned(),
             run_step_id: run_step_id.map(ToOwned::to_owned),
             event_type: event_type.to_owned(),
             severity: severity.to_owned(),
-            message: message.to_owned(),
-            payload,
+            message: safe_message,
+            payload: safe_payload,
             created_at: now_s,
+        };
+
+        if let Some(ref tx) = self.event_tx
+            && let Ok(val) = serde_json::to_value(&event)
+        {
+            let _ = tx.send(val);
+        }
+
+        Ok(event)
+    }
+
+    async fn observe_device_context(&self, run: &Run) -> Option<ObservedDeviceSnapshot> {
+        let devices = self.devices.as_ref()?;
+        let device_id = run
+            .reserved_device_id
+            .as_deref()
+            .or(run.device_id.as_deref())?;
+
+        let action_req = DeviceActionRequest {
+            action: AdbAction::DumpHierarchy,
+            package_name: run.current_app.clone(),
+            from_screen: None,
+            to_screen: None,
+            from_screen_id: None,
+            to_screen_id: None,
+            selector: None,
+        };
+        let result = devices
+            .execute_device_action(device_id, &action_req)
+            .await
+            .ok()?;
+        let xml = result.output.hierarchy_xml?;
+        let pkg = extract_xml_package_name(&xml)
+            .or_else(|| run.current_app.clone())
+            .unwrap_or_else(|| "android.system".to_owned());
+        let elements = parse_elements_from_xml(&xml);
+        let ui_text = elements
+            .iter()
+            .flat_map(|el| {
+                [
+                    el.text.as_deref(),
+                    el.content_desc.as_deref(),
+                    el.resource_id.as_deref(),
+                ]
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sign_in_detected = hierarchy_looks_like_sign_in(&xml, &ui_text);
+
+        let snap = ScreenSnapshot {
+            package_name: pkg.clone(),
+            activity_name: None,
+            title: None,
+            hierarchy_xml: Some(xml.clone()),
+            elements,
+            app_version: None,
+            android_version: None,
+            device_id: Some(device_id.to_owned()),
+            metadata: json!({ "source": "resume_observation" }),
+        };
+        let (fingerprint, _) = compute_screen_fingerprint(&snap);
+        let matched_screen_id = RecordingService::new(self.db.clone())
+            .list_screens(Some(&pkg))
+            .await
+            .ok()
+            .and_then(|candidates| match_screen(&snap, &candidates))
+            .map(|m| m.screen.id);
+
+        Some(ObservedDeviceSnapshot {
+            sign_in_detected,
+            observed_screen: json!({
+                "package_name": pkg,
+                "screen_id": matched_screen_id,
+                "fingerprint": fingerprint,
+                "ui_text": ui_text,
+            }),
         })
+    }
+
+    async fn execute_restore_steps(&self, run: &Run, steps: &[RestoreStep]) -> Result<(), String> {
+        let Some(devices) = self.devices.as_ref() else {
+            return Ok(());
+        };
+        let Some(device_id) = run
+            .reserved_device_id
+            .as_deref()
+            .or(run.device_id.as_deref())
+        else {
+            return Ok(());
+        };
+
+        for step in steps {
+            if let Some(action) = restore_step_to_adb_action(step, run.current_app.as_deref()) {
+                let req = DeviceActionRequest {
+                    action,
+                    package_name: run.current_app.clone(),
+                    from_screen: None,
+                    to_screen: step.to_screen_id.as_ref().map(|_| ScreenSnapshot {
+                        package_name: run
+                            .current_app
+                            .clone()
+                            .unwrap_or_else(|| "android.system".to_owned()),
+                        activity_name: None,
+                        title: None,
+                        hierarchy_xml: None,
+                        elements: Vec::new(),
+                        app_version: None,
+                        android_version: None,
+                        device_id: Some(device_id.to_owned()),
+                        metadata: json!({ "restore_step": true }),
+                    }),
+                    from_screen_id: step.from_screen_id.clone(),
+                    to_screen_id: step.to_screen_id.clone(),
+                    selector: Some(step.selector.clone()),
+                };
+                if let Err(err) = devices.execute_device_action(device_id, &req).await {
+                    logs::warning(
+                        "queue.restore",
+                        &format!(
+                            "Restore step '{}' failed on device '{device_id}': {err}",
+                            step.action_type
+                        ),
+                    );
+                    return Err(format!(
+                        "Context restoration step '{}' failed on device '{device_id}': {err}",
+                        step.action_type
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -4261,12 +4588,9 @@ impl QueueService {
             }
         }
 
-        // Also redact raw values from the feedback caller's context for sensitive keys.
-        let feedback_redactor = if secret_values.is_empty() {
-            self.redactor.clone()
-        } else {
-            Redactor::from_secrets(secret_values)
-        };
+        // Also redact raw values from the feedback caller's context for sensitive keys,
+        // preserving settings-level secrets already configured on self.redactor.
+        let feedback_redactor = self.redactor.with_additional_secrets(secret_values);
 
         let mut redacted_fields = Vec::new();
         let safe_comment = redact_pii_string(comment_trimmed, &feedback_redactor);
@@ -4288,13 +4612,7 @@ impl QueueService {
             "details": safe_context,
         });
 
-        let id = req
-            .run_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(new_id);
+        let id = new_id();
         let now = now_utc();
         let now_s = fmt_ts(now);
 
@@ -4444,5 +4762,85 @@ fn feedback_from_stored(
         context,
         redacted_fields,
         created_at,
+    }
+}
+
+struct ObservedDeviceSnapshot {
+    sign_in_detected: bool,
+    observed_screen: Value,
+}
+
+pub(crate) fn extract_xml_package_name(xml: &str) -> Option<String> {
+    let marker = "package=\"";
+    let start = xml.find(marker)? + marker.len();
+    let rest = &xml[start..];
+    let end = rest.find('"')?;
+    let pkg = rest[..end].trim();
+    if pkg.is_empty() {
+        None
+    } else {
+        Some(pkg.to_owned())
+    }
+}
+
+pub(crate) fn hierarchy_looks_like_sign_in(xml: &str, ui_text: &str) -> bool {
+    let combined = format!(
+        "{} {}",
+        xml.to_ascii_lowercase(),
+        ui_text.to_ascii_lowercase()
+    );
+    const SIGN_IN_MARKERS: [&str; 12] = [
+        "sign in",
+        "log in",
+        "login",
+        "two-factor",
+        "2fa",
+        "one-time password",
+        "otp",
+        "verification code",
+        "verify your identity",
+        "captcha",
+        "recaptcha",
+        "hcaptcha",
+    ];
+    SIGN_IN_MARKERS.iter().any(|m| combined.contains(m))
+}
+
+fn restore_step_to_adb_action(step: &RestoreStep, fallback_pkg: Option<&str>) -> Option<AdbAction> {
+    let sel = &step.selector;
+    let coord = |k: &str| {
+        sel.get(k)
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+    };
+    let str_val = |k: &str| {
+        sel.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    match step.action_type.trim().to_ascii_lowercase().as_str() {
+        "tap" => Some(AdbAction::Tap {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+        }),
+        "back" => Some(AdbAction::Back),
+        "home" => Some(AdbAction::Home),
+        "recents" => Some(AdbAction::Recents),
+        "swipe" => Some(AdbAction::Swipe {
+            x1: coord("x1").unwrap_or(0),
+            y1: coord("y1").unwrap_or(0),
+            x2: coord("x2").unwrap_or(0),
+            y2: coord("y2").unwrap_or(0),
+            duration_ms: None,
+        }),
+        "launch_app" => Some(AdbAction::LaunchApp {
+            package_name: str_val("package_name")
+                .or_else(|| fallback_pkg.map(ToOwned::to_owned))
+                .unwrap_or_else(|| "android.system".to_owned()),
+            activity: str_val("activity"),
+        }),
+        _ => None,
     }
 }

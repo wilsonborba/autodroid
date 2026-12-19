@@ -151,6 +151,7 @@ impl FromStr for StepOutcomeKind {
 #[serde(rename_all = "snake_case")]
 pub enum AllocationMode {
     #[default]
+    #[serde(rename = "automatic", alias = "auto")]
     Auto,
     Manual,
 }
@@ -158,7 +159,7 @@ pub enum AllocationMode {
 impl AllocationMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Auto => "auto",
+            Self::Auto => "automatic",
             Self::Manual => "manual",
         }
     }
@@ -168,8 +169,8 @@ impl FromStr for AllocationMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "auto" => Ok(Self::Auto),
+        match s.trim().to_ascii_lowercase().as_str() {
+            "automatic" | "auto" => Ok(Self::Auto),
             "manual" => Ok(Self::Manual),
             other => Err(format!("unknown allocation mode: {other}")),
         }
