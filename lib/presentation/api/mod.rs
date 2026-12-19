@@ -1,0 +1,123 @@
+pub mod cloud_routes;
+pub mod engine_routes;
+pub mod schemas;
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::get;
+use futures_util::stream::{self, Stream, StreamExt};
+use tokio_stream::wrappers::BroadcastStream;
+
+use crate::core::logs::LogHub;
+use crate::core::response::{ApiError, ApiResponse};
+use crate::core::settings::ServiceKind;
+use crate::domain::{SystemService, TaskRegistry};
+use crate::presentation::api::schemas::{HealthData, LogsStreamQuery, ReadyData, VersionData};
+
+const DEFAULT_LOGS_REPLAY_LIMIT: usize = 50;
+const MAX_LOGS_REPLAY_LIMIT: usize = 256;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub system: SystemService,
+    pub logs: LogHub,
+    pub tasks: TaskRegistry,
+}
+
+impl AppState {
+    pub fn new(system: SystemService, logs: LogHub) -> Self {
+        let tasks = TaskRegistry::new(system.settings().service);
+        Self {
+            system,
+            logs,
+            tasks,
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    match state.system.settings().service {
+        ServiceKind::Engine => engine_routes::router(state),
+        ServiceKind::Cloud => cloud_routes::router(state),
+    }
+}
+
+pub(crate) fn base_routes() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/ready", get(ready_handler))
+        .route("/version", get(version_handler))
+        .route("/logs/stream", get(logs_stream_handler))
+}
+
+pub async fn health_handler(State(state): State<AppState>) -> ApiResponse<HealthData> {
+    let label = state.system.settings().service.display_label();
+    let data = state.system.health();
+    ApiResponse::ok("health_ok", format!("{label} is healthy."), data)
+}
+
+pub async fn ready_handler(
+    State(state): State<AppState>,
+) -> Result<ApiResponse<ReadyData>, ApiError> {
+    let label = state.system.settings().service.display_label();
+    match state.system.readiness().await {
+        Ok(data) => Ok(ApiResponse::ok(
+            "service_ready",
+            format!("{label} is ready."),
+            data,
+        )),
+        Err(failure) => Err(ApiError::service_unavailable(
+            "service_not_ready",
+            format!("{label} storage is not ready."),
+        )
+        .with_details(failure.details)),
+    }
+}
+
+pub async fn version_handler(State(state): State<AppState>) -> ApiResponse<VersionData> {
+    let label = state.system.settings().service.display_label();
+    let data = state.system.version();
+    ApiResponse::ok(
+        "version_retrieved",
+        format!("{label} version retrieved."),
+        data,
+    )
+}
+
+pub async fn logs_stream_handler(
+    State(state): State<AppState>,
+    Query(query): Query<LogsStreamQuery>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LOGS_REPLAY_LIMIT)
+        .min(MAX_LOGS_REPLAY_LIMIT);
+    let receiver = state.logs.subscribe();
+    let recent = state.logs.recent(limit);
+
+    let replay_stream = stream::iter(
+        recent
+            .into_iter()
+            .map(|line| Ok::<Event, Infallible>(Event::default().data(line))),
+    );
+    let live_stream = BroadcastStream::new(receiver).filter_map(|item| async move {
+        match item {
+            Ok(line) => Some(Ok::<Event, Infallible>(Event::default().data(line))),
+            Err(_) => None,
+        }
+    });
+
+    Sse::new(replay_stream.chain(live_stream)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
+
+pub async fn fallback_not_found() -> ApiError {
+    ApiError::not_found("route_not_found", "The requested endpoint was not found.")
+}

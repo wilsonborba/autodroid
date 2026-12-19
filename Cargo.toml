@@ -1,0 +1,50 @@
+[package]
+name = "autodroid"
+version = "2.0.0"
+edition = "2024"
+authors = ["Wilson Borba <wilsonmatheuslimaborba@gmail.com>"]
+description = "AutoDroid v2 Rust backend: local device automation engine and Asodya cloud management API"
+
+[lib]
+path = "lib/lib.rs"
+
+[[bin]]
+name = "autodroid-engine"
+path = "lib/engine_main.rs"
+
+[[bin]]
+name = "autodroid-cloud"
+path = "lib/cloud_main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+dotenvy = "0.15"
+futures-util = "0.3"
+hex = "0.4"
+petgraph = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "any", "postgres", "sqlite", "migrate", "macros", "chrono", "json"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[build-dependencies]
+chrono = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
