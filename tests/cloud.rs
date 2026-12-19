@@ -4,26 +4,33 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::http::StatusCode;
-use axum::routing::post;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Path as AxumPath, Query as AxumQuery, State as AxumState};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tower::ServiceExt;
 
-use autodroid::core::logs::LogHub;
-use autodroid::core::response::ApiError;
-use autodroid::core::settings::{ServiceKind, Settings};
+use autodroid::core::logs::{LogHub, Redactor};
+use autodroid::core::response::{ApiError, ApiResponse};
+use autodroid::core::settings::{CouchDbConfig, ServiceKind, Settings};
 use autodroid::dal::remote::CloudClient;
-use autodroid::dal::{DbPool, RemoteClients};
+use autodroid::dal::{CouchDbClient, DbPool, RemoteClients};
+use autodroid::domain::models::queue::SubmitRunRequest;
 use autodroid::domain::models::{
     CloudCommandView, CloudDecisionReport, CloudDeviceGroupReport, CloudDeviceReport,
     CloudHeartbeatRequest, CloudRunReport, CloudStatsReport, DEFAULT_CLOUD_BASE_URL,
+    EnrollEngineRequest, LocalCloudEnrollRequest,
 };
+use autodroid::domain::services::devices::DeviceService;
+use autodroid::domain::services::queue::QueueService;
 use autodroid::domain::services::{LocalCloudService, SystemService};
 use autodroid::domain::tasks::{
-    BoxFuture, CloudSyncTask, CommandExecutionOutcome, HeartbeatSnapshotProvider,
-    RemoteCommandHandler, SyncCycleOutcome,
+    BoxFuture, CloudSyncTask, CommandExecutionOutcome, EngineRemoteCommandHandler,
+    EngineSnapshotProvider, HeartbeatSnapshotProvider, RemoteCommandHandler, SyncCycleOutcome,
 };
 use autodroid::presentation::api::{AppState, build_router};
 
@@ -167,6 +174,7 @@ impl HeartbeatSnapshotProvider for MockEngineRuntime {
                     }),
                     started_at: Some("2026-12-19T14:00:00Z".to_owned()),
                     finished_at: None,
+                    ..Default::default()
                 }]),
                 decisions: Some(vec![CloudDecisionReport {
                     decision_id: "dec-1".to_owned(),
@@ -188,6 +196,7 @@ impl HeartbeatSnapshotProvider for MockEngineRuntime {
                     running_runs: 1,
                     metrics: json!({"emulator_count": 2}),
                 }),
+                ..Default::default()
             }
         })
     }
@@ -1095,4 +1104,988 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     cloud.db.close().await;
     cloud.stop().await;
+}
+
+#[tokio::test]
+async fn csrf_enrollment_sends_and_auto_extracts_csrf_header() {
+    type RecordedHeaders = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    let seen_headers: RecordedHeaders = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+
+    let mock_gw = Router::new().route(
+        "/me/engines/enroll",
+        post(move |headers: HeaderMap| {
+            let seen = Arc::clone(&seen_clone);
+            async move {
+                let cookie = headers
+                    .get("cookie")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let csrf = headers
+                    .get("x-csrf-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                seen.lock().expect("lock").push((cookie, csrf));
+                ApiResponse::created(
+                    "engine_enrolled",
+                    "ok",
+                    json!({
+                        "engine": {
+                            "id": "eng-csrf-1",
+                            "user_uuid_id": "owner-csrf",
+                            "name": "CSRF Engine",
+                            "hostname": null,
+                            "engine_version": null,
+                            "status": "enrolled",
+                            "capabilities": {},
+                            "allocation_policy": {},
+                            "queue_paused": false,
+                            "last_heartbeat_at": null,
+                            "enrolled_at": "2026-12-19T16:00:00Z",
+                            "disconnected_by": null,
+                            "disconnected_at": null,
+                            "last_error_code": null,
+                            "last_error_text": null,
+                            "created_at": "2026-12-19T16:00:00Z",
+                            "updated_at": "2026-12-19T16:00:00Z"
+                        },
+                        "engine_token": "ad_eng_csrf_test_token",
+                        "token_type": "Bearer"
+                    }),
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind gw");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, mut rx) = watch::channel(false);
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_gw)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+
+    let client = CloudClient::new().expect("client");
+    let base_url = format!("http://{addr}");
+    let enroll_req = EnrollEngineRequest {
+        engine_id: Some("eng-csrf-1".to_owned()),
+        name: "CSRF Engine".to_owned(),
+        hostname: None,
+        engine_version: None,
+        capabilities: None,
+    };
+
+    // 1. Auto-extract csrf=<val> from session_cookie when csrf_token is None
+    client
+        .enroll_engine(
+            &base_url,
+            None,
+            Some("sid=sess-123; csrf=auto-csrf-999; HttpOnly"),
+            None,
+            &enroll_req,
+        )
+        .await
+        .expect("auto csrf enroll");
+
+    // 2. Explicit csrf_token overrides cookie extraction
+    client
+        .enroll_engine(
+            &base_url,
+            None,
+            Some("sid=sess-123; csrf=ignored-csrf"),
+            Some("explicit-csrf-777"),
+            &enroll_req,
+        )
+        .await
+        .expect("explicit csrf enroll");
+
+    // 3. Through LocalCloudService::enroll with csrf_token
+    let temp = TempDir::new().expect("temp dir");
+    let mut env = HashMap::new();
+    env.insert(
+        "AUTODROID_SQLITE_PATH".to_owned(),
+        temp.path().join("eng.db").to_string_lossy().into_owned(),
+    );
+    let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
+    let db = DbPool::connect(&settings).await.expect("db");
+    let local = LocalCloudService::new(db.clone());
+    local
+        .enroll(
+            &client,
+            LocalCloudEnrollRequest {
+                cloud_base_url: Some(base_url),
+                session_cookie: Some("sid=sess-456; csrf=cookie-csrf-321".to_owned()),
+                csrf_token: Some("explicit-local-csrf".to_owned()),
+                engine_name: Some("CSRF Local".to_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("local enroll with csrf");
+
+    let recorded = seen_headers.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(
+        recorded[0],
+        (
+            Some("sid=sess-123; csrf=auto-csrf-999; HttpOnly".to_owned()),
+            Some("auto-csrf-999".to_owned())
+        )
+    );
+    assert_eq!(
+        recorded[1],
+        (
+            Some("sid=sess-123; csrf=ignored-csrf".to_owned()),
+            Some("explicit-csrf-777".to_owned())
+        )
+    );
+    assert_eq!(
+        recorded[2],
+        (
+            Some("sid=sess-456; csrf=cookie-csrf-321".to_owned()),
+            Some("explicit-local-csrf".to_owned())
+        )
+    );
+
+    db.close().await;
+    let _ = tx.send(true);
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clears() {
+    let temp = TempDir::new().expect("temp dir");
+    let cloud = spawn_service(ServiceKind::Cloud, &temp.path().join("cloud.db"), None).await;
+    let http = reqwest::Client::new();
+    let owner_uuid = "44444444-4444-4444-8444-444444444444";
+
+    let enroll: Value = http
+        .post(format!("{}/me/engines/enroll", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({"engine_id": "eng-stale", "name": "Stale Guard"}))
+        .send()
+        .await
+        .expect("enroll")
+        .json()
+        .await
+        .expect("json");
+    let token = enroll["data"]["engine_token"].as_str().expect("token");
+
+    // Initial heartbeat with 1 local group + 1 pending decision + initial policy
+    let hb1 = http
+        .post(format!("{}/engines/eng-stale/heartbeat", cloud.base_url))
+        .bearer_auth(token)
+        .json(&json!({
+            "queue_paused": false,
+            "allocation_policy": {"strategy": "round_robin"},
+            "device_groups": [{
+                "group_id": "grp-local",
+                "name": "Local Group",
+                "description": "Original description",
+                "member_device_ids": ["dev-1"],
+                "is_active": true
+            }],
+            "decisions": [{
+                "decision_id": "dec-stale",
+                "run_id": "run-stale",
+                "decision_type": "confirm",
+                "prompt": "Continue?",
+                "options": ["yes", "no"],
+                "status": "pending"
+            }]
+        }))
+        .send()
+        .await
+        .expect("hb1");
+    assert_eq!(hb1.status(), StatusCode::OK);
+
+    // Owner creates a new cloud group, clears grp-local description with null, updates policy, stops queue, and answers decision
+    let cg = http
+        .post(format!(
+            "{}/me/engines/eng-stale/device-groups",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({"group_id": "grp-cloud-pending", "name": "Cloud Pending"}))
+        .send()
+        .await
+        .expect("create cloud group");
+    assert_eq!(cg.status(), StatusCode::CREATED);
+
+    let clear_desc: Value = http
+        .patch(format!(
+            "{}/me/engines/eng-stale/device-groups/grp-local",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({"description": null}))
+        .send()
+        .await
+        .expect("clear desc")
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        clear_desc["data"]["group"]["description"].is_null(),
+        "expected description cleared to null: {clear_desc}"
+    );
+
+    http.put(format!(
+        "{}/me/engines/eng-stale/allocation-policy",
+        cloud.base_url
+    ))
+    .header("x-uuid", owner_uuid)
+    .json(&json!({"strategy": "least_loaded"}))
+    .send()
+    .await
+    .expect("update policy");
+
+    http.post(format!(
+        "{}/me/engines/eng-stale/queue/stop",
+        cloud.base_url
+    ))
+    .header("x-uuid", owner_uuid)
+    .send()
+    .await
+    .expect("stop queue");
+
+    http.post(format!(
+        "{}/me/engines/eng-stale/runs/run-stale/decisions/dec-stale/answer",
+        cloud.base_url
+    ))
+    .header("x-uuid", owner_uuid)
+    .json(&json!({"selected_option": "yes", "answer_note": "approved remotely"}))
+    .send()
+    .await
+    .expect("answer decision");
+
+    // Stale heartbeat arrives with OLD state (missing grp-cloud-pending, old description, dec-stale=pending, old policy, queue_paused=false)
+    let hb_stale = http
+        .post(format!("{}/engines/eng-stale/heartbeat", cloud.base_url))
+        .bearer_auth(token)
+        .json(&json!({
+            "queue_paused": false,
+            "allocation_policy": {"strategy": "round_robin"},
+            "device_groups": [{
+                "group_id": "grp-local",
+                "name": "Local Group",
+                "description": "Stale description",
+                "member_device_ids": ["dev-1"],
+                "is_active": true
+            }],
+            "decisions": [{
+                "decision_id": "dec-stale",
+                "run_id": "run-stale",
+                "decision_type": "confirm",
+                "prompt": "Continue?",
+                "options": ["yes", "no"],
+                "status": "pending"
+            }]
+        }))
+        .send()
+        .await
+        .expect("hb_stale");
+    assert_eq!(hb_stale.status(), StatusCode::OK);
+
+    // Verify stale heartbeat did NOT delete grp-cloud-pending, revert grp-local null description, revert policy/queue, or revert dec-stale!
+    let groups_after: Value = http
+        .get(format!(
+            "{}/me/engines/eng-stale/device-groups",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("list groups")
+        .json()
+        .await
+        .expect("json");
+    let group_list = groups_after["data"].as_array().expect("groups array");
+    assert_eq!(group_list.len(), 2);
+    assert!(
+        group_list
+            .iter()
+            .any(|g| g["group_id"] == "grp-cloud-pending")
+    );
+    let grp_local = group_list
+        .iter()
+        .find(|g| g["group_id"] == "grp-local")
+        .expect("grp-local");
+    assert!(grp_local["description"].is_null());
+
+    let engine_after: Value = http
+        .get(format!("{}/me/engines/eng-stale", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("get engine")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        engine_after["data"]["allocation_policy"]["strategy"],
+        "least_loaded"
+    );
+    assert_eq!(engine_after["data"]["queue_paused"], true);
+
+    let decisions_after: Value = http
+        .get(format!("{}/me/engines/eng-stale/decisions", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("list decisions")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(decisions_after["data"][0]["status"], "answered");
+    assert_eq!(decisions_after["data"][0]["selected_option"], "yes");
+
+    cloud.db.close().await;
+    cloud.stop().await;
+}
+
+#[tokio::test]
+async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
+    let temp = TempDir::new().expect("temp dir");
+    let cloud = spawn_service(ServiceKind::Cloud, &temp.path().join("cloud.db"), None).await;
+    let engine = spawn_service(ServiceKind::Engine, &temp.path().join("engine.db"), None).await;
+    let http = reqwest::Client::new();
+    let owner_uuid = "55555555-5555-4555-8555-555555555555";
+
+    let enroll_resp: Value = http
+        .post(format!("{}/cloud/enroll", engine.base_url))
+        .json(&json!({
+            "cloud_base_url": cloud.base_url,
+            "user_uuid_id": owner_uuid,
+            "engine_name": "Parity Engine"
+        }))
+        .send()
+        .await
+        .expect("enroll")
+        .json()
+        .await
+        .expect("json");
+    let engine_id = enroll_resp["data"]["engine_id"]
+        .as_str()
+        .expect("engine_id")
+        .to_owned();
+
+    // Seed 25 runs in local engine DB and test EngineSnapshotProvider pagination with page_size=10
+    let devices = DeviceService::new(engine.db.clone());
+    let queue = QueueService::new(engine.db.clone());
+    for idx in 0..25 {
+        queue
+            .submit_run(
+                SubmitRunRequest {
+                    run_id: Some(format!("paginated-run-{idx:02}")),
+                    ..Default::default()
+                },
+                Some(owner_uuid.to_owned()),
+            )
+            .await
+            .expect("submit run");
+    }
+
+    let snapshot_provider = Arc::new(
+        EngineSnapshotProvider::new(devices.clone(), queue.clone(), "2.0.0").with_page_size(10),
+    );
+    let command_handler = Arc::new(EngineRemoteCommandHandler::new(devices, queue));
+    let sync_task = CloudSyncTask::new(
+        LocalCloudService::new(engine.db.clone()),
+        CloudClient::new().expect("client"),
+        snapshot_provider,
+        command_handler,
+    );
+
+    assert!(matches!(
+        sync_task.sync_once().await,
+        SyncCycleOutcome::Synced { .. }
+    ));
+
+    // Verify all 25 runs were synced (no 50-record cap or single-page truncation)
+    let runs_json: Value = http
+        .get(format!("{}/me/engines/{engine_id}/runs", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("list runs")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(runs_json["data"].as_array().expect("runs").len(), 25);
+
+    // Issue parity commands: create_step, create_flow, update_queue_settings, benchmark_routes, submit_feedback, reprioritize_run
+    let create_step: Value = http
+        .post(format!("{}/me/engines/{engine_id}/steps", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({
+            "slug": "cloud-tap-login",
+            "name": "Tap Login",
+            "action_type": "tap",
+            "selector": {"id": "login_btn"}
+        }))
+        .send()
+        .await
+        .expect("create step")
+        .json()
+        .await
+        .expect("json");
+    let step_cmd_id = create_step["data"]["command"]["id"]
+        .as_str()
+        .expect("cmd id")
+        .to_owned();
+
+    let create_flow: Value = http
+        .post(format!("{}/me/engines/{engine_id}/flows", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({
+            "slug": "cloud-login-flow",
+            "name": "Cloud Login Flow",
+            "package_name": "com.example.app",
+            "steps": [{
+                "name": "Open App",
+                "action_type": "launch_app",
+                "selector": {"package": "com.example.app"}
+            }]
+        }))
+        .send()
+        .await
+        .expect("create flow")
+        .json()
+        .await
+        .expect("json");
+    let flow_cmd_id = create_flow["data"]["command"]["id"]
+        .as_str()
+        .expect("flow cmd id")
+        .to_owned();
+
+    let queue_settings: Value = http
+        .patch(format!(
+            "{}/me/engines/{engine_id}/queue/settings",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({"default_decision_wait_seconds": 180}))
+        .send()
+        .await
+        .expect("queue settings")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        queue_settings["message"]["code"],
+        "queue_settings_update_queued"
+    );
+
+    let reprio: Value = http
+        .patch(format!(
+            "{}/me/engines/{engine_id}/runs/paginated-run-00/priority",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({"priority": 999}))
+        .send()
+        .await
+        .expect("reprioritize")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(reprio["message"]["code"], "run_reprioritize_queued");
+
+    let feedback: Value = http
+        .post(format!(
+            "{}/me/engines/{engine_id}/feedback",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .json(&json!({
+            "run_id": "paginated-run-00",
+            "category": "general",
+            "rating": 5,
+            "comment": "Cloud parity worked"
+        }))
+        .send()
+        .await
+        .expect("feedback")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(feedback["message"]["code"], "feedback_submit_queued");
+
+    // Cycle 2 executes all 5 commands via real EngineRemoteCommandHandler
+    assert_eq!(
+        sync_task.sync_once().await,
+        SyncCycleOutcome::Synced {
+            commands_processed: 5,
+            commands_failed: 0,
+        }
+    );
+
+    // Inspect command results via GET /me/engines/{id}/commands/{cmd_id}
+    let step_cmd: Value = http
+        .get(format!(
+            "{}/me/engines/{engine_id}/commands/{step_cmd_id}",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("get step cmd")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(step_cmd["data"]["status"], "succeeded");
+    assert_eq!(step_cmd["data"]["result"]["slug"], "cloud-tap-login");
+
+    let flow_cmd: Value = http
+        .get(format!(
+            "{}/me/engines/{engine_id}/commands/{flow_cmd_id}",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("get flow cmd")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(flow_cmd["data"]["status"], "succeeded");
+    let created_flow_id = flow_cmd["data"]["result"]["id"]
+        .as_str()
+        .expect("flow id")
+        .to_owned();
+
+    // Cycle 3 pushes updated catalog & run projections back to cloud
+    assert!(matches!(
+        sync_task.sync_once().await,
+        SyncCycleOutcome::Synced { .. }
+    ));
+
+    let flows_list: Value = http
+        .get(format!("{}/me/engines/{engine_id}/flows", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("list flows")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(flows_list["data"].as_array().expect("flows").len(), 1);
+
+    let flow_detail: Value = http
+        .get(format!(
+            "{}/me/engines/{engine_id}/flows/{created_flow_id}",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("get flow")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(flow_detail["data"]["slug"], "cloud-login-flow");
+
+    let capacity: Value = http
+        .get(format!(
+            "{}/me/engines/{engine_id}/host/capacity",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("host capacity")
+        .json()
+        .await
+        .expect("json");
+    assert!(capacity["data"]["cpu_cores"].is_number());
+
+    let run_progress: Value = http
+        .get(format!(
+            "{}/me/engines/{engine_id}/runs/paginated-run-00/progress",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("run progress")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(run_progress["data"]["run_id"], "paginated-run-00");
+
+    let run_events: Value = http
+        .get(format!(
+            "{}/me/engines/{engine_id}/runs/paginated-run-00/events",
+            cloud.base_url
+        ))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("run events")
+        .json()
+        .await
+        .expect("json");
+    assert!(run_events["data"].is_array());
+
+    engine.db.close().await;
+    cloud.db.close().await;
+    engine.stop().await;
+    cloud.stop().await;
+}
+
+#[tokio::test]
+async fn local_engine_security_guard_blocks_non_loopback_and_checks_local_token() {
+    let temp = TempDir::new().expect("temp dir");
+    let mut env = HashMap::new();
+    env.insert(
+        "AUTODROID_SQLITE_PATH".to_owned(),
+        temp.path().join("sec1.db").to_string_lossy().into_owned(),
+    );
+    let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
+    let db = DbPool::connect(&settings).await.expect("db");
+    let app = build_router(AppState::new(
+        SystemService::new(settings, db.clone(), RemoteClients::default()),
+        LogHub::new(),
+    ));
+
+    // Non-loopback ConnectInfo without local token -> 403 on /cloud/status and /logs/stream, 200 on /health
+    let mut req_remote = Request::builder()
+        .uri("/cloud/status")
+        .body(Body::empty())
+        .expect("req");
+    req_remote
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 10], 45678))));
+    let res_remote = app.clone().oneshot(req_remote).await.expect("res");
+    assert_eq!(res_remote.status(), StatusCode::FORBIDDEN);
+
+    let mut req_logs = Request::builder()
+        .uri("/logs/stream")
+        .body(Body::empty())
+        .expect("req");
+    req_logs
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 10], 45678))));
+    let res_logs = app.clone().oneshot(req_logs).await.expect("res");
+    assert_eq!(res_logs.status(), StatusCode::FORBIDDEN);
+
+    let mut req_health = Request::builder()
+        .uri("/health")
+        .body(Body::empty())
+        .expect("req");
+    req_health
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 10], 45678))));
+    let res_health = app.clone().oneshot(req_health).await.expect("res");
+    assert_eq!(res_health.status(), StatusCode::OK);
+
+    // Loopback ConnectInfo -> 200 OK on /cloud/status
+    let mut req_loopback = Request::builder()
+        .uri("/cloud/status")
+        .body(Body::empty())
+        .expect("req");
+    req_loopback
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678))));
+    let res_loopback = app.clone().oneshot(req_loopback).await.expect("res");
+    assert_eq!(res_loopback.status(), StatusCode::OK);
+    db.close().await;
+
+    // With AUTODROID_LOCAL_TOKEN set, non-loopback requires matching bearer token
+    env.insert(
+        "AUTODROID_SQLITE_PATH".to_owned(),
+        temp.path().join("sec2.db").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "AUTODROID_LOCAL_TOKEN".to_owned(),
+        "local-secret-token-42".to_owned(),
+    );
+    let settings_tok = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
+    let db_tok = DbPool::connect(&settings_tok).await.expect("db");
+    let app_tok = build_router(AppState::new(
+        SystemService::new(settings_tok, db_tok.clone(), RemoteClients::default()),
+        LogHub::new(),
+    ));
+
+    let mut req_bad_tok = Request::builder()
+        .uri("/cloud/status")
+        .header("authorization", "Bearer wrong-token")
+        .body(Body::empty())
+        .expect("req");
+    req_bad_tok
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 10], 45678))));
+    let res_bad_tok = app_tok.clone().oneshot(req_bad_tok).await.expect("res");
+    assert_eq!(res_bad_tok.status(), StatusCode::UNAUTHORIZED);
+
+    let mut req_good_tok = Request::builder()
+        .uri("/cloud/status")
+        .header("authorization", "Bearer local-secret-token-42")
+        .body(Body::empty())
+        .expect("req");
+    req_good_tok
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 10], 45678))));
+    let res_good_tok = app_tok.clone().oneshot(req_good_tok).await.expect("res");
+    assert_eq!(res_good_tok.status(), StatusCode::OK);
+
+    db_tok.close().await;
+}
+
+#[derive(Default)]
+struct MockCouchState {
+    db_exists: bool,
+    docs: HashMap<String, (String, Value)>,
+    rev_counter: u64,
+}
+
+#[tokio::test]
+async fn couchdb_real_document_store_ensure_put_get_delete_roundtrip() {
+    let couch_state = Arc::new(Mutex::new(MockCouchState::default()));
+
+    let mock_couch = Router::new()
+        .route(
+            "/{db}",
+            get(
+                |AxumState(state): AxumState<Arc<Mutex<MockCouchState>>>| async move {
+                    let guard = state.lock().expect("lock");
+                    if guard.db_exists {
+                        (
+                            StatusCode::OK,
+                            axum::Json(json!({"db_name": "autodroid_docs"})),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({"error": "not_found"})),
+                        )
+                    }
+                },
+            )
+            .put(
+                |AxumState(state): AxumState<Arc<Mutex<MockCouchState>>>| async move {
+                    let mut guard = state.lock().expect("lock");
+                    guard.db_exists = true;
+                    (StatusCode::CREATED, axum::Json(json!({"ok": true})))
+                },
+            ),
+        )
+        .route(
+            "/{db}/{doc_id}",
+            get(
+                |AxumState(state): AxumState<Arc<Mutex<MockCouchState>>>,
+                 AxumPath((_, doc_id)): AxumPath<(String, String)>| async move {
+                    let guard = state.lock().expect("lock");
+                    if let Some((rev, mut doc)) = guard.docs.get(&doc_id).cloned() {
+                        if let Some(obj) = doc.as_object_mut() {
+                            obj.insert("_id".to_owned(), json!(doc_id));
+                            obj.insert("_rev".to_owned(), json!(rev));
+                        }
+                        (StatusCode::OK, axum::Json(doc))
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({"error": "not_found"})),
+                        )
+                    }
+                },
+            )
+            .put(
+                |AxumState(state): AxumState<Arc<Mutex<MockCouchState>>>,
+                 AxumPath((_, doc_id)): AxumPath<(String, String)>,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    let mut guard = state.lock().expect("lock");
+                    if let Some((existing_rev, _)) = guard.docs.get(&doc_id)
+                        && body.get("_rev").and_then(Value::as_str) != Some(existing_rev.as_str())
+                    {
+                        return (
+                            StatusCode::CONFLICT,
+                            axum::Json(json!({"error": "conflict"})),
+                        );
+                    }
+                    guard.rev_counter += 1;
+                    let new_rev = format!("{}-abc", guard.rev_counter);
+                    guard.docs.insert(doc_id.clone(), (new_rev.clone(), body));
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(json!({"ok": true, "id": doc_id, "rev": new_rev})),
+                    )
+                },
+            )
+            .delete(
+                |AxumState(state): AxumState<Arc<Mutex<MockCouchState>>>,
+                 AxumPath((_, doc_id)): AxumPath<(String, String)>,
+                 AxumQuery(params): AxumQuery<HashMap<String, String>>| async move {
+                    let mut guard = state.lock().expect("lock");
+                    if let Some((existing_rev, _)) = guard.docs.get(&doc_id)
+                        && params.get("rev").map(String::as_str) == Some(existing_rev.as_str())
+                    {
+                        guard.docs.remove(&doc_id);
+                        (StatusCode::OK, axum::Json(json!({"ok": true})))
+                    } else {
+                        (
+                            StatusCode::CONFLICT,
+                            axum::Json(json!({"error": "conflict"})),
+                        )
+                    }
+                },
+            ),
+        )
+        .with_state(Arc::clone(&couch_state));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind couch");
+    let addr = listener.local_addr().expect("addr");
+    let (tx, mut rx) = watch::channel(false);
+    let join = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_couch)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+
+    let mut env = HashMap::new();
+    env.insert("COUCHDB_URL".to_owned(), format!("http://{addr}"));
+    env.insert("COUCHDB_USER".to_owned(), "admin".to_owned());
+    env.insert("COUCHDB_PASSWORD".to_owned(), "couch-pass".to_owned());
+    env.insert("COUCHDB_DATABASE".to_owned(), "autodroid_docs".to_owned());
+    let settings = Settings::from_map(ServiceKind::Cloud, &env).expect("settings");
+    let couch_cfg: CouchDbConfig = settings.couchdb.clone().expect("couch cfg");
+    let client = CouchDbClient::new(couch_cfg, Redactor::from_settings(&settings)).expect("client");
+
+    client.ensure_database().await.expect("ensure db");
+    client.probe().await.expect("probe after ensure");
+
+    let put_res = client
+        .put_document("obs/1", &json!({"package": "com.example", "step": 1}))
+        .await
+        .expect("put doc");
+    assert_eq!(put_res["ok"], true);
+
+    // Second put without _rev resolves 409 conflict automatically
+    let put_res2 = client
+        .put_document("obs/1", &json!({"package": "com.example", "step": 2}))
+        .await
+        .expect("put update doc");
+    let rev2 = put_res2["rev"].as_str().expect("rev2").to_owned();
+
+    let fetched = client
+        .get_document("obs/1")
+        .await
+        .expect("get doc")
+        .expect("doc exists");
+    assert_eq!(fetched["step"], 2);
+
+    let mirror_res = client
+        .mirror_observation_document("eng-1", "obs-99", &json!({"ok": true}))
+        .await
+        .expect("mirror obs");
+    assert_eq!(mirror_res["ok"], true);
+
+    client
+        .delete_document("obs/1", &rev2)
+        .await
+        .expect("delete doc");
+    assert!(
+        client
+            .get_document("obs/1")
+            .await
+            .expect("get deleted")
+            .is_none()
+    );
+
+    let _ = tx.send(true);
+    let _ = join.await;
+}
+
+#[tokio::test]
+async fn engine_conf_loading_and_enrollment_token_redaction() {
+    let temp = TempDir::new().expect("temp dir");
+    let conf_path = temp.path().join("engine.conf");
+    std::fs::write(
+        &conf_path,
+        "# Test engine.conf\n\
+         host=127.0.0.1\n\
+         port=7788\n\
+         adb_path=/opt/custom/adb\n\
+         cloud_base_url=https://cloud.example.com/apps/autodroid/v1\n\
+         AUTODROID_CLOUD_ENROLLMENT_TOKEN=ignored-in-conf\n",
+    )
+    .expect("write engine.conf");
+
+    let mut env = HashMap::new();
+    env.insert(
+        "AUTODROID_SQLITE_PATH".to_owned(),
+        temp.path().join("conf.db").to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "AUTODROID_CLOUD_ENROLLMENT_TOKEN".to_owned(),
+        "ad_eng_startup_secret_987".to_owned(),
+    );
+    env.insert(
+        "AUTODROID_LOCAL_TOKEN".to_owned(),
+        "local_tok_654".to_owned(),
+    );
+
+    let settings = Settings::from_env_with_config(ServiceKind::Engine, &env, Some(&conf_path))
+        .expect("load settings with engine.conf");
+    assert_eq!(settings.host, "127.0.0.1");
+    assert_eq!(settings.port, 7788);
+    assert_eq!(settings.adb_path.as_deref(), Some("/opt/custom/adb"));
+    assert_eq!(
+        settings.cloud_base_url,
+        "https://cloud.example.com/apps/autodroid/v1"
+    );
+    assert_eq!(
+        settings.cloud_enrollment_token(),
+        Some("ad_eng_startup_secret_987")
+    );
+    assert_eq!(settings.local_token(), Some("local_tok_654"));
+
+    // Debug output and Redactor must never expose tokens
+    let debug_str = format!("{settings:?}");
+    assert!(!debug_str.contains("ad_eng_startup_secret_987"));
+    assert!(!debug_str.contains("local_tok_654"));
+    let redactor = Redactor::from_settings(&settings);
+    assert!(
+        !redactor
+            .clean("token=ad_eng_startup_secret_987")
+            .contains("ad_eng_startup_secret_987")
+    );
+
+    // Explicit env vars override engine.conf values
+    env.insert("AUTODROID_ADB_PATH".to_owned(), "/usr/bin/adb".to_owned());
+    let overridden = Settings::from_env_with_config(ServiceKind::Engine, &env, Some(&conf_path))
+        .expect("override settings");
+    assert_eq!(overridden.adb_path.as_deref(), Some("/usr/bin/adb"));
+
+    // Startup enrollment runs once when enrollment token is present and skips on repeat
+    let db = DbPool::connect(&settings).await.expect("db");
+    let local = LocalCloudService::new(db.clone());
+    let client = CloudClient::new().expect("client");
+    assert!(
+        local
+            .try_startup_enroll(&client, &settings)
+            .await
+            .expect("startup enroll")
+    );
+    assert!(
+        !local
+            .try_startup_enroll(&client, &settings)
+            .await
+            .expect("second startup enroll skipped")
+    );
+    let status = local.status().await.expect("status");
+    assert_eq!(status.enrollment_status, "enrolled");
+    assert_eq!(
+        status.cloud_base_url,
+        "https://cloud.example.com/apps/autodroid/v1"
+    );
+
+    db.close().await;
 }

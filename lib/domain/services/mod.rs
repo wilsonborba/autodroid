@@ -7,17 +7,18 @@ pub mod recording;
 
 pub use cloud::{CloudService, CloudServiceError, LocalCloudService};
 pub use flows::{
-    BoxFuture, DeviceDriver, DriverActionAck, DriverError, FlowError, FlowService,
-    MissingInputDetail, ScriptedDeviceDriver, validate_flow_inputs, wait_for_expected_screen,
+    AdbDeviceDriver, BoxFuture, DeviceDriver, DriverActionAck, DriverError, FlowError, FlowService,
+    MissingInputDetail, validate_flow_inputs, wait_for_expected_screen,
 };
 pub use planner::{
-    EXPECTED_RETRY_SCORER_VERSION, FEWEST_STEPS_PLANNER_VERSION, FewestStepsPlanner, PlannerError,
-    RoutePlanner, UNIT_HOP_SCORER_VERSION, WEIGHTED_PLANNER_VERSION, WeightedDijkstraPlanner,
-    run_planner_benchmark,
+    EXPECTED_RETRY_SCORER_VERSION, FEWEST_STEPS_PLANNER_VERSION, FewestStepsPlanner,
+    PYTHON_V1_PLANNER_VERSION, PYTHON_V1_SCORER_VERSION, PlannerError,
+    PythonV1DurationTruncatePlanner, RoutePlanner, UNIT_HOP_SCORER_VERSION,
+    WEIGHTED_PLANNER_VERSION, WeightedDijkstraPlanner, run_planner_benchmark,
 };
 pub use recording::{
     RecordingError, RecordingService, compute_next_ewma, compute_screen_fingerprint, match_screen,
-    parse_elements_from_xml,
+    parse_elements_from_xml, redact_json_value, redact_snapshot, redact_text_preserving_lines,
 };
 use serde_json::{Value, json};
 
@@ -58,6 +59,10 @@ impl SystemService {
 
     pub fn db(&self) -> &DbPool {
         &self.db
+    }
+
+    pub fn remote(&self) -> &RemoteClients {
+        &self.remote
     }
 
     pub fn health(&self) -> HealthData {

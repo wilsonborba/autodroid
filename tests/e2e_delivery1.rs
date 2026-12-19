@@ -15,8 +15,8 @@ use autodroid::core::logs::{LogHub, Redactor};
 use autodroid::core::settings::{ServiceKind, Settings};
 use autodroid::dal::local::adb::{
     AdbAction, AdbActionOutput, AdbAuthState, AdbClient, AdbConnectResult, AdbError, AdbPairResult,
-    AdbTransportKind, DeviceIdentityProbe, DiscoveredAdbDevice, WifiConnectRequest,
-    WifiPairRequest,
+    AdbTransportKind, DeviceIdentityProbe, DiscoveredAdbDevice, ForegroundAppComponent,
+    WifiConnectRequest, WifiPairRequest,
 };
 use autodroid::dal::local::emulator::{
     AvdInfo, EmulatorError, EmulatorManager, EmulatorStartResult, EmulatorStopResult, HostCapacity,
@@ -39,6 +39,7 @@ struct FakeAdbClient {
     devices: Arc<Mutex<Vec<DiscoveredAdbDevice>>>,
     probes: Arc<Mutex<HashMap<String, DeviceIdentityProbe>>>,
     actions: Arc<Mutex<Vec<(String, String)>>>,
+    foreground_app: Arc<Mutex<Option<ForegroundAppComponent>>>,
 }
 
 impl FakeAdbClient {
@@ -163,6 +164,14 @@ impl AdbClient for FakeAdbClient {
             .lock()
             .expect("actions lock")
             .push((endpoint.to_owned(), action_name.clone()));
+        if let AdbAction::LaunchApp {
+            package_name,
+            activity,
+        } = action
+        {
+            *self.foreground_app.lock().expect("fg lock") =
+                Some((package_name.clone(), activity.clone()));
+        }
         let is_dump = matches!(action, AdbAction::DumpHierarchy);
         Box::pin(async move {
             Ok(AdbActionOutput {
@@ -180,6 +189,14 @@ impl AdbClient for FakeAdbClient {
                 ..Default::default()
             })
         })
+    }
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        _endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>> {
+        let fg = self.foreground_app.lock().expect("fg lock").clone();
+        Box::pin(async move { Ok(fg) })
     }
 }
 
@@ -705,6 +722,7 @@ async fn engine_delivery1_full_lifecycle_via_real_router() {
             poll_interval: Duration::from_millis(20),
             heartbeat_timeout: Duration::from_secs(60),
             max_steps_per_tick: 16,
+            ..Default::default()
         },
     ));
     let (disp_stop_tx, disp_stop_rx) = watch::channel(false);

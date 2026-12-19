@@ -1,27 +1,29 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::Row;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::core::logs::Redactor;
 use crate::dal::DbPool;
+use crate::dal::local::adb::AdbAction;
 use crate::domain::models::{
     ActionOutcomeKind, ComposeChildPlan, ComposeRunPlan, ComposeRunRequest, CreateFlowRequest,
     CreateFlowStepRequest, CreateSharedStepRequest, ExecuteFlowRequest, ExecutedStepOutcome,
-    FlowInputSpec, FlowStep, NavigateRouteRequest, RecordObservationResult, RecordedScreen,
-    RoutePlanRequest, RoutePlanResult, SavedFlow, ScreenObservation, ScreenSnapshot, SharedStep,
-    SimulatedStepOutcome, SingleActionRequest, SingleRequestExecutionResult, UpdateFlowRequest,
-    UpdateSharedStepRequest, WaitScreenOutcome,
+    FlowInputSpec, FlowStep, NavigateRouteRequest, PlannedStep, RecordObservationResult,
+    RecordedScreen, RoutePlanRequest, RoutePlanResult, SavedFlow, ScreenObservation,
+    ScreenSnapshot, SharedStep, SingleActionRequest, SingleRequestExecutionResult,
+    UpdateFlowRequest, UpdateSharedStepRequest, WaitScreenOutcome,
 };
+use crate::domain::services::devices::{DeviceService, DeviceServiceError};
 use crate::domain::services::planner::{PlannerError, RoutePlanner, WeightedDijkstraPlanner};
 use crate::domain::services::recording::{
-    RecordingError, RecordingService, compute_screen_fingerprint, match_screen,
+    RecordingError, RecordingService, compute_screen_fingerprint, match_screen, redact_json_value,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -73,112 +75,357 @@ pub trait DeviceDriver: Send + Sync {
     ) -> BoxFuture<'a, Result<(), DriverError>>;
 }
 
-pub struct ScriptedDeviceDriver {
-    outcomes: Mutex<Vec<SimulatedStepOutcome>>,
-    current_app: Mutex<Option<String>>,
-    last_snapshot: Mutex<Option<ScreenSnapshot>>,
-    app_switch_override: Mutex<Option<String>>,
+#[derive(Clone)]
+pub struct AdbDeviceDriver {
+    devices: DeviceService,
 }
 
-impl ScriptedDeviceDriver {
-    pub fn from_outcomes(outcomes: Vec<SimulatedStepOutcome>) -> Self {
-        let mut reversed = outcomes;
-        reversed.reverse();
-        Self {
-            outcomes: Mutex::new(reversed),
-            current_app: Mutex::new(None),
-            last_snapshot: Mutex::new(None),
-            app_switch_override: Mutex::new(None),
+impl AdbDeviceDriver {
+    pub fn new(devices: DeviceService) -> Self {
+        Self { devices }
+    }
+}
+
+fn map_device_err(err: DeviceServiceError) -> DriverError {
+    match err {
+        DeviceServiceError::NotFound(m)
+        | DeviceServiceError::Conflict(m)
+        | DeviceServiceError::BadRequest(m)
+        | DeviceServiceError::External(m)
+        | DeviceServiceError::Database(m) => DriverError::CommandFailed(m),
+    }
+}
+
+fn json_i32(val: Option<&Value>) -> Option<i32> {
+    val.and_then(|v| v.as_i64())
+        .and_then(|n| i32::try_from(n).ok())
+}
+
+fn json_u32(val: Option<&Value>) -> Option<u32> {
+    val.and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn flow_action_to_adb(
+    action_type: &str,
+    selector: &Value,
+    params: &Value,
+    fallback_package: &str,
+) -> Result<AdbAction, DriverError> {
+    let coord = |key: &str| -> Option<i32> {
+        json_i32(params.get(key)).or_else(|| json_i32(selector.get(key)))
+    };
+    let str_param = |key: &str| -> Option<String> {
+        params
+            .get(key)
+            .or_else(|| selector.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    match action_type.trim().to_ascii_lowercase().as_str() {
+        "tap" => Ok(AdbAction::Tap {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+        }),
+        "long_press" => Ok(AdbAction::LongPress {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+            duration_ms: json_u32(params.get("duration_ms")),
+        }),
+        "double_tap" => Ok(AdbAction::DoubleTap {
+            x: coord("x").unwrap_or(0),
+            y: coord("y").unwrap_or(0),
+            interval_ms: json_u32(params.get("interval_ms")),
+        }),
+        "swipe" => Ok(AdbAction::Swipe {
+            x1: coord("x1").unwrap_or(0),
+            y1: coord("y1").unwrap_or(0),
+            x2: coord("x2").unwrap_or(0),
+            y2: coord("y2").unwrap_or(0),
+            duration_ms: json_u32(params.get("duration_ms")),
+        }),
+        "drag" => Ok(AdbAction::Drag {
+            x1: coord("x1").unwrap_or(0),
+            y1: coord("y1").unwrap_or(0),
+            x2: coord("x2").unwrap_or(0),
+            y2: coord("y2").unwrap_or(0),
+            duration_ms: json_u32(params.get("duration_ms")),
+        }),
+        "type_text" => {
+            let text = str_param("text")
+                .or_else(|| str_param("body"))
+                .or_else(|| str_param("query"))
+                .or_else(|| str_param("value"))
+                .unwrap_or_default();
+            if text.is_empty() {
+                return Err(DriverError::CommandFailed(
+                    "type_text requires a non-empty text parameter".to_owned(),
+                ));
+            }
+            Ok(AdbAction::TypeText { text })
         }
-    }
-
-    pub fn with_initial_app(mut self, package_name: impl Into<String>) -> Self {
-        self.current_app = Mutex::new(Some(package_name.into()));
-        self
-    }
-
-    pub fn with_forced_active_app(self, package_name: impl Into<String>) -> Self {
-        *self.app_switch_override.lock().expect("lock") = Some(package_name.into());
-        self
+        "keyevent" => Ok(AdbAction::Keyevent {
+            keycode: str_param("keycode").unwrap_or_else(|| "KEYCODE_ENTER".to_owned()),
+        }),
+        "back" => Ok(AdbAction::Back),
+        "home" => Ok(AdbAction::Home),
+        "recents" => Ok(AdbAction::Recents),
+        "launch_app" => Ok(AdbAction::LaunchApp {
+            package_name: str_param("package_name").unwrap_or_else(|| fallback_package.to_owned()),
+            activity: str_param("activity"),
+        }),
+        "stop_app" => Ok(AdbAction::StopApp {
+            package_name: str_param("package_name").unwrap_or_else(|| fallback_package.to_owned()),
+        }),
+        "list_apps" => Ok(AdbAction::ListApps {
+            include_system: params.get("include_system").and_then(|v| v.as_bool()),
+        }),
+        "dump_hierarchy" => Ok(AdbAction::DumpHierarchy),
+        "screen_capture" => Ok(AdbAction::ScreenCapture),
+        other => Err(DriverError::CommandFailed(format!(
+            "unsupported ADB action type '{other}'"
+        ))),
     }
 }
 
-impl DeviceDriver for ScriptedDeviceDriver {
+impl DeviceDriver for AdbDeviceDriver {
     fn execute_action<'a>(
         &'a self,
-        _device_id: &'a str,
+        device_id: &'a str,
         package_name: &'a str,
-        _action_type: &'a str,
-        _selector: &'a Value,
-        _params: &'a Value,
+        action_type: &'a str,
+        selector: &'a Value,
+        params: &'a Value,
     ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
         Box::pin(async move {
-            let next = self.outcomes.lock().expect("lock").pop();
-            if let Some(sim) = next {
-                if sim.delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(sim.delay_ms)).await;
-                }
-                if sim.command_failed {
-                    return Err(DriverError::CommandFailed(
-                        sim.error_message
-                            .unwrap_or_else(|| "simulated driver command failure".to_owned()),
-                    ));
-                }
-                if let Some(pkg) = sim.package_name.clone() {
-                    *self.current_app.lock().expect("lock") = Some(pkg);
-                } else {
-                    *self.current_app.lock().expect("lock") = Some(package_name.to_owned());
-                }
-                *self.last_snapshot.lock().expect("lock") = sim.observed_screen.clone();
-                Ok(DriverActionAck {
-                    duration_ms: sim.delay_ms.max(1) as i64,
-                    recovery_ms: sim.recovery_ms,
-                    immediate_screen: sim.observed_screen,
-                })
-            } else {
-                *self.current_app.lock().expect("lock") = Some(package_name.to_owned());
-                *self.last_snapshot.lock().expect("lock") = None;
-                Ok(DriverActionAck {
-                    duration_ms: 1,
-                    recovery_ms: 0,
-                    immediate_screen: None,
-                })
+            let (device, endpoint, _) = self
+                .devices
+                .resolve_authorized_endpoint(device_id)
+                .await
+                .map_err(map_device_err)?;
+            let adb_action = flow_action_to_adb(action_type, selector, params, package_name)?;
+            let started = Instant::now();
+            let out = self
+                .devices
+                .adb()
+                .execute_action(&endpoint, &adb_action)
+                .await
+                .map_err(|e| DriverError::CommandFailed(e.to_string()))?;
+            let duration_ms = (started.elapsed().as_millis() as i64).max(1);
+            if !out.success {
+                return Err(DriverError::CommandFailed(format!(
+                    "ADB action '{action_type}' did not succeed"
+                )));
             }
+            let immediate_screen = if matches!(adb_action, AdbAction::DumpHierarchy) {
+                if let Some(xml) = out.hierarchy_xml {
+                    let fg = self
+                        .devices
+                        .adb()
+                        .get_foreground_app(&endpoint)
+                        .await
+                        .ok()
+                        .flatten();
+                    Some(ScreenSnapshot {
+                        package_name: fg
+                            .as_ref()
+                            .map(|(p, _)| p.clone())
+                            .unwrap_or_else(|| package_name.to_owned()),
+                        activity_name: fg.and_then(|(_, a)| a),
+                        title: None,
+                        elements: crate::domain::services::recording::parse_elements_from_xml(&xml),
+                        hierarchy_xml: Some(xml),
+                        app_version: None,
+                        android_version: device.android_version,
+                        device_id: Some(device.id),
+                        metadata: json!({ "source": "adb_device_driver" }),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            Ok(DriverActionAck {
+                duration_ms,
+                recovery_ms: 0,
+                immediate_screen,
+            })
         })
     }
 
     fn capture_screen<'a>(
         &'a self,
-        _device_id: &'a str,
-        _expected_package: Option<&'a str>,
+        device_id: &'a str,
+        expected_package: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<ScreenSnapshot>, DriverError>> {
-        Box::pin(async move { Ok(self.last_snapshot.lock().expect("lock").clone()) })
+        Box::pin(async move {
+            self.devices
+                .capture_screen_snapshot(device_id, expected_package)
+                .await
+                .map_err(|e| DriverError::CaptureFailed(e.to_string()))
+        })
     }
 
     fn current_app_package<'a>(
         &'a self,
-        _device_id: &'a str,
+        device_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, DriverError>> {
         Box::pin(async move {
-            if let Some(forced) = self.app_switch_override.lock().expect("lock").clone() {
-                return Ok(Some(forced));
-            }
-            Ok(self.current_app.lock().expect("lock").clone())
+            let fg = self
+                .devices
+                .get_foreground_app(device_id)
+                .await
+                .map_err(map_device_err)?;
+            Ok(fg.map(|(pkg, _)| pkg))
         })
     }
 
     fn launch_app<'a>(
         &'a self,
-        _device_id: &'a str,
+        device_id: &'a str,
         package_name: &'a str,
     ) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
-            if self.app_switch_override.lock().expect("lock").is_some() {
-                return Ok(());
-            }
-            *self.current_app.lock().expect("lock") = Some(package_name.to_owned());
+            let (_device, endpoint, _) = self
+                .devices
+                .resolve_authorized_endpoint(device_id)
+                .await
+                .map_err(map_device_err)?;
+            let action = AdbAction::LaunchApp {
+                package_name: package_name.to_owned(),
+                activity: None,
+            };
+            self.devices
+                .adb()
+                .execute_action(&endpoint, &action)
+                .await
+                .map_err(|e| DriverError::AppSwitchFailed(e.to_string()))?;
             Ok(())
         })
+    }
+}
+
+pub mod test_helpers {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use serde_json::Value;
+
+    use super::{BoxFuture, DeviceDriver, DriverActionAck, DriverError};
+    use crate::domain::models::{ScreenSnapshot, SimulatedStepOutcome};
+
+    pub struct ScriptedDeviceDriver {
+        outcomes: Mutex<Vec<SimulatedStepOutcome>>,
+        current_app: Mutex<Option<String>>,
+        last_snapshot: Mutex<Option<ScreenSnapshot>>,
+        app_switch_override: Mutex<Option<String>>,
+    }
+
+    impl ScriptedDeviceDriver {
+        pub fn from_outcomes(outcomes: Vec<SimulatedStepOutcome>) -> Self {
+            let mut reversed = outcomes;
+            reversed.reverse();
+            Self {
+                outcomes: Mutex::new(reversed),
+                current_app: Mutex::new(None),
+                last_snapshot: Mutex::new(None),
+                app_switch_override: Mutex::new(None),
+            }
+        }
+
+        pub fn with_initial_app(mut self, package_name: impl Into<String>) -> Self {
+            self.current_app = Mutex::new(Some(package_name.into()));
+            self
+        }
+
+        pub fn with_forced_active_app(self, package_name: impl Into<String>) -> Self {
+            *self.app_switch_override.lock().expect("lock") = Some(package_name.into());
+            self
+        }
+    }
+
+    impl DeviceDriver for ScriptedDeviceDriver {
+        fn execute_action<'a>(
+            &'a self,
+            _device_id: &'a str,
+            package_name: &'a str,
+            _action_type: &'a str,
+            _selector: &'a Value,
+            _params: &'a Value,
+        ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
+            Box::pin(async move {
+                let next = self.outcomes.lock().expect("lock").pop();
+                if let Some(sim) = next {
+                    if sim.delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(sim.delay_ms)).await;
+                    }
+                    if sim.command_failed {
+                        return Err(DriverError::CommandFailed(
+                            sim.error_message
+                                .unwrap_or_else(|| "simulated driver command failure".to_owned()),
+                        ));
+                    }
+                    if let Some(pkg) = sim.package_name.clone() {
+                        *self.current_app.lock().expect("lock") = Some(pkg);
+                    } else {
+                        *self.current_app.lock().expect("lock") = Some(package_name.to_owned());
+                    }
+                    *self.last_snapshot.lock().expect("lock") = sim.observed_screen.clone();
+                    Ok(DriverActionAck {
+                        duration_ms: sim.delay_ms.max(1) as i64,
+                        recovery_ms: sim.recovery_ms,
+                        immediate_screen: sim.observed_screen,
+                    })
+                } else {
+                    *self.current_app.lock().expect("lock") = Some(package_name.to_owned());
+                    *self.last_snapshot.lock().expect("lock") = None;
+                    Ok(DriverActionAck {
+                        duration_ms: 1,
+                        recovery_ms: 0,
+                        immediate_screen: None,
+                    })
+                }
+            })
+        }
+
+        fn capture_screen<'a>(
+            &'a self,
+            _device_id: &'a str,
+            _expected_package: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Option<ScreenSnapshot>, DriverError>> {
+            Box::pin(async move { Ok(self.last_snapshot.lock().expect("lock").clone()) })
+        }
+
+        fn current_app_package<'a>(
+            &'a self,
+            _device_id: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, DriverError>> {
+            Box::pin(async move {
+                if let Some(forced) = self.app_switch_override.lock().expect("lock").clone() {
+                    return Ok(Some(forced));
+                }
+                Ok(self.current_app.lock().expect("lock").clone())
+            })
+        }
+
+        fn launch_app<'a>(
+            &'a self,
+            _device_id: &'a str,
+            package_name: &'a str,
+        ) -> BoxFuture<'a, Result<(), DriverError>> {
+            Box::pin(async move {
+                if self.app_switch_override.lock().expect("lock").is_some() {
+                    return Ok(());
+                }
+                *self.current_app.lock().expect("lock") = Some(package_name.to_owned());
+                Ok(())
+            })
+        }
     }
 }
 
@@ -228,6 +475,25 @@ impl From<sqlx::Error> for FlowError {
     }
 }
 
+fn validate_input_value_type(spec: &FlowInputSpec, val: &Value) -> Result<(), FlowError> {
+    let ty = spec.input_type.trim().to_ascii_lowercase();
+    let ok = match ty.as_str() {
+        "string" => val.is_string(),
+        "boolean" | "bool" => val.is_boolean(),
+        "integer" | "int" => val.as_i64().is_some() || val.as_u64().is_some(),
+        "number" | "float" => val.is_number(),
+        "json" | "object" | "array" | "" => !val.is_null(),
+        _ => !val.is_null(),
+    };
+    if !ok {
+        return Err(FlowError::Validation(format!(
+            "input '{}' expects type '{}'",
+            spec.input_key, spec.input_type
+        )));
+    }
+    Ok(())
+}
+
 pub fn validate_flow_inputs(
     flow: &SavedFlow,
     supplied: &Value,
@@ -262,6 +528,7 @@ pub fn validate_flow_inputs(
         });
 
         if let Some(val) = present_val {
+            validate_input_value_type(spec, &val)?;
             resolved.insert(spec.input_key.clone(), val);
             continue;
         }
@@ -269,6 +536,7 @@ pub fn validate_flow_inputs(
         if let Some(default_val) = &spec.default_value
             && !default_val.is_null()
         {
+            validate_input_value_type(spec, default_val)?;
             resolved.insert(spec.input_key.clone(), default_val.clone());
             continue;
         }
@@ -291,6 +559,28 @@ pub fn validate_flow_inputs(
     }
 
     Ok(Value::Object(resolved))
+}
+
+fn collect_flow_secrets(flow: &SavedFlow, resolved_inputs: &Value) -> Vec<String> {
+    let Some(map) = resolved_inputs.as_object() else {
+        return Vec::new();
+    };
+    let mut secrets = Vec::new();
+    for spec in &flow.inputs {
+        if !spec.is_secret {
+            continue;
+        }
+        if let Some(val) = map.get(&spec.input_key) {
+            match val {
+                Value::String(s) if !s.is_empty() => secrets.push(s.clone()),
+                Value::Number(n) => secrets.push(n.to_string()),
+                Value::Bool(b) => secrets.push(b.to_string()),
+                Value::Null => {}
+                other => secrets.push(other.to_string()),
+            }
+        }
+    }
+    secrets
 }
 
 fn substitute_value(val: &Value, inputs: &Value) -> Value {
@@ -409,12 +699,27 @@ fn slugify(raw: &str, fallback_prefix: &str) -> String {
 pub struct FlowService {
     db: DbPool,
     recording: RecordingService,
+    redactor: Redactor,
 }
 
 impl FlowService {
     pub fn new(db: DbPool) -> Self {
-        let recording = RecordingService::new(db.clone());
-        Self { db, recording }
+        let redactor = Redactor::default();
+        let recording = RecordingService::with_redactor(db.clone(), redactor.clone());
+        Self {
+            db,
+            recording,
+            redactor,
+        }
+    }
+
+    pub fn with_redactor(db: DbPool, redactor: Redactor) -> Self {
+        let recording = RecordingService::with_redactor(db.clone(), redactor.clone());
+        Self {
+            db,
+            recording,
+            redactor,
+        }
     }
 
     pub fn recording(&self) -> &RecordingService {
@@ -1315,6 +1620,14 @@ impl FlowService {
         &self,
         req: &ComposeRunRequest,
     ) -> Result<ComposeRunPlan, FlowError> {
+        let (plan, _) = self.build_composed_execution_plan(req).await?;
+        Ok(plan)
+    }
+
+    async fn build_composed_execution_plan(
+        &self,
+        req: &ComposeRunRequest,
+    ) -> Result<(ComposeRunPlan, HashMap<String, (Value, Vec<String>)>), FlowError> {
         if req.device_id.trim().is_empty() {
             return Err(FlowError::Validation("device_id is required".to_owned()));
         }
@@ -1334,40 +1647,110 @@ impl FlowService {
         let mut total_steps = 0_usize;
         let mut app_switches = 0_usize;
         let mut prev_pkg: Option<String> = None;
+        let mut flow_contexts: HashMap<String, (Value, Vec<String>)> = HashMap::new();
 
         for (idx, item) in req.flows.iter().enumerate() {
             let flow = self.get_flow(&item.flow_id).await?;
             let merged_inputs = merge_json_objects(&req.shared_inputs, &item.inputs);
             let validated =
                 validate_flow_inputs(&flow, &merged_inputs, item.active_branches.as_deref())?;
+            let secrets = collect_flow_secrets(&flow, &validated);
+            flow_contexts.insert(flow.id.clone(), (validated.clone(), secrets));
 
-            let requires_app_switch = prev_pkg
-                .as_deref()
-                .map(|p| p != flow.package_name)
-                .unwrap_or(true);
-            if requires_app_switch && idx > 0 {
-                app_switches += 1;
+            let mut visited = HashSet::new();
+            visited.insert(flow.id.clone());
+            let mut expanded: Vec<(String, String, FlowStep)> = Vec::new();
+            self.expand_and_validate_child_flows(
+                &flow,
+                &merged_inputs,
+                item.active_branches.as_deref(),
+                &mut expanded,
+                &mut visited,
+                &mut flow_contexts,
+            )
+            .await?;
+
+            let mut item_switches = 0_usize;
+            for (_owner, step_pkg, _) in &expanded {
+                if let Some(prev) = prev_pkg.as_deref()
+                    && prev != step_pkg
+                {
+                    item_switches += 1;
+                }
+                prev_pkg = Some(step_pkg.clone());
             }
-            prev_pkg = Some(flow.package_name.clone());
-            total_steps += flow.steps.len();
+            if expanded.is_empty() {
+                if let Some(prev) = prev_pkg.as_deref()
+                    && prev != flow.package_name
+                {
+                    item_switches += 1;
+                }
+                prev_pkg = Some(flow.package_name.clone());
+            }
+            app_switches += item_switches;
+            total_steps += expanded.len();
 
+            let requires_app_switch = idx == 0 || item_switches > 0;
             child_flows.push(ComposeChildPlan {
                 order: idx + 1,
                 flow_id: flow.id,
                 flow_name: flow.name,
                 package_name: flow.package_name,
                 requires_app_switch,
-                step_count: flow.steps.len(),
+                step_count: expanded.len(),
                 validated_inputs: validated,
             });
         }
 
-        Ok(ComposeRunPlan {
-            run_id,
-            device_id: req.device_id.clone(),
-            child_flows,
-            total_steps,
-            app_switches,
+        Ok((
+            ComposeRunPlan {
+                run_id,
+                device_id: req.device_id.clone(),
+                child_flows,
+                total_steps,
+                app_switches,
+            },
+            flow_contexts,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn expand_and_validate_child_flows<'a>(
+        &'a self,
+        flow: &'a SavedFlow,
+        merged_inputs: &'a Value,
+        active_branches: Option<&'a [String]>,
+        out: &'a mut Vec<(String, String, FlowStep)>,
+        visited: &'a mut HashSet<String>,
+        contexts: &'a mut HashMap<String, (Value, Vec<String>)>,
+    ) -> BoxFuture<'a, Result<(), FlowError>> {
+        Box::pin(async move {
+            for step in &flow.steps {
+                if let Some(child_id) = step.child_flow_id.as_deref() {
+                    if !visited.insert(child_id.to_owned()) {
+                        return Err(FlowError::Validation(format!(
+                            "cycle detected in child_flow_id '{child_id}'"
+                        )));
+                    }
+                    let child = self.get_flow(child_id).await?;
+                    let validated = validate_flow_inputs(&child, merged_inputs, active_branches)?;
+                    let secrets = collect_flow_secrets(&child, &validated);
+                    contexts.insert(child.id.clone(), (validated, secrets));
+                    self.expand_and_validate_child_flows(
+                        &child,
+                        merged_inputs,
+                        active_branches,
+                        out,
+                        visited,
+                        contexts,
+                    )
+                    .await?;
+                    visited.remove(child_id);
+                } else {
+                    out.push((flow.id.clone(), flow.package_name.clone(), step.clone()));
+                }
+            }
+            Ok(())
         })
     }
 
@@ -1489,7 +1872,7 @@ impl FlowService {
                             device_id,
                             &req.package_name,
                             exp_screen,
-                            (req.timeout_ms.max(10) as u64).min(200),
+                            req.timeout_ms.max(10) as u64,
                             10,
                         )
                         .await;
@@ -1521,13 +1904,13 @@ impl FlowService {
                                 Some("bounded wait ended on wrong screen".to_owned()),
                             ),
                             WaitScreenOutcome::Timeout { elapsed_ms, .. } => (
-                                ActionOutcomeKind::CommandSent,
+                                ActionOutcomeKind::Unknown,
                                 None,
                                 None,
                                 ack.duration_ms + elapsed_ms,
                                 elapsed_ms,
-                                0_i64,
-                                None,
+                                req.recovery_ms.max(ack.recovery_ms),
+                                Some("timed out waiting for expected screen".to_owned()),
                             ),
                         }
                     }
@@ -1640,9 +2023,14 @@ impl FlowService {
         req: &ComposeRunRequest,
         driver: &dyn DeviceDriver,
     ) -> Result<SingleRequestExecutionResult, FlowError> {
-        let plan = self.plan_composed_flows(req).await?;
+        let (plan, flow_contexts) = self.build_composed_execution_plan(req).await?;
         let primary_flow_id = plan.child_flows.first().map(|c| c.flow_id.as_str());
         let now = Utc::now();
+
+        let mut all_secrets: Vec<String> = Vec::new();
+        for (_, secrets) in flow_contexts.values() {
+            all_secrets.extend(secrets.iter().cloned());
+        }
 
         self.insert_run_record(
             &plan.run_id,
@@ -1667,46 +2055,6 @@ impl FlowService {
             let flow = self.get_flow(&child.flow_id).await?;
             current_child_flow_id = Some(flow.id.clone());
 
-            let active_pkg = driver
-                .current_app_package(&req.device_id)
-                .await
-                .unwrap_or(None);
-            if active_pkg.as_deref() != Some(flow.package_name.as_str()) {
-                let _ = driver.launch_app(&req.device_id, &flow.package_name).await;
-                let verified_pkg = driver
-                    .current_app_package(&req.device_id)
-                    .await
-                    .unwrap_or(None);
-                if verified_pkg.as_deref() != Some(flow.package_name.as_str()) {
-                    let msg = format!(
-                        "failed to verify target app '{}' opened before running child flow '{}' (active={:?})",
-                        flow.package_name, flow.id, verified_pkg
-                    );
-                    global_step_order += 1;
-                    current_step_order = Some(global_step_order);
-                    let fail = ExecutedStepOutcome {
-                        step_order: global_step_order,
-                        child_flow_id: Some(flow.id.clone()),
-                        package_name: flow.package_name.clone(),
-                        step_name: format!("switch_to_{}", flow.package_name),
-                        action_type: "launch_app".to_owned(),
-                        status: "failed".to_owned(),
-                        outcome_kind: ActionOutcomeKind::WrongScreen,
-                        screen_id: None,
-                        duration_ms: 0,
-                        wait_elapsed_ms: 0,
-                        observation_id: None,
-                        error_code: Some("app_switch_verification_failed".to_owned()),
-                        error_message: Some(msg.clone()),
-                    };
-                    self.record_run_step(&plan.run_id, None, &fail, Utc::now())
-                        .await?;
-                    failed_step = Some(fail);
-                    break 'outer;
-                }
-            }
-            current_app_package = Some(flow.package_name.clone());
-
             let mut visited_child_flows = HashSet::new();
             visited_child_flows.insert(flow.id.clone());
 
@@ -1714,7 +2062,46 @@ impl FlowService {
             self.expand_flow_steps(&flow, &mut expanded_steps, &mut visited_child_flows)
                 .await?;
 
+            if expanded_steps.is_empty() {
+                if let Err(fail) = self
+                    .verify_or_switch_app(
+                        driver,
+                        &req.device_id,
+                        &flow.package_name,
+                        &flow.id,
+                        &mut global_step_order,
+                        &mut current_step_order,
+                    )
+                    .await
+                {
+                    self.record_run_step(&plan.run_id, None, &fail, &all_secrets, Utc::now())
+                        .await?;
+                    failed_step = Some(fail);
+                    break 'outer;
+                }
+                current_app_package = Some(flow.package_name.clone());
+                continue;
+            }
+
             for (owner_flow_id, pkg, step) in expanded_steps {
+                if current_app_package.as_deref() != Some(pkg.as_str())
+                    && let Err(fail) = self
+                        .verify_or_switch_app(
+                            driver,
+                            &req.device_id,
+                            &pkg,
+                            &owner_flow_id,
+                            &mut global_step_order,
+                            &mut current_step_order,
+                        )
+                        .await
+                {
+                    self.record_run_step(&plan.run_id, None, &fail, &all_secrets, Utc::now())
+                        .await?;
+                    failed_step = Some(fail);
+                    break 'outer;
+                }
+
                 global_step_order += 1;
                 current_step_order = Some(global_step_order);
                 current_child_flow_id = Some(owner_flow_id.clone());
@@ -1729,8 +2116,13 @@ impl FlowService {
                 )
                 .await?;
 
-                let resolved_selector = substitute_value(&step.selector, &child.validated_inputs);
-                let resolved_params = substitute_value(&step.params, &child.validated_inputs);
+                let (owner_inputs, owner_secrets) = flow_contexts
+                    .get(&owner_flow_id)
+                    .map(|(v, s)| (v, s.as_slice()))
+                    .unwrap_or((&child.validated_inputs, &[]));
+
+                let resolved_selector = substitute_value(&step.selector, owner_inputs);
+                let resolved_params = substitute_value(&step.params, owner_inputs);
 
                 let expected_screen = if let Some(exp_id) = step.expected_screen_id.as_deref() {
                     self.recording.get_screen(exp_id).await?
@@ -1796,7 +2188,7 @@ impl FlowService {
                                     &req.device_id,
                                     &pkg,
                                     exp_screen,
-                                    (step.timeout_ms.max(10) as u64).min(200),
+                                    step.timeout_ms.max(10) as u64,
                                     10,
                                 )
                                 .await;
@@ -1856,35 +2248,38 @@ impl FlowService {
 
                 let obs_res = self
                     .recording
-                    .record_observation(&ScreenObservation {
-                        id: None,
-                        user_uuid_id: req.user_uuid_id.clone(),
-                        run_id: Some(plan.run_id.clone()),
-                        device_id: Some(req.device_id.clone()),
-                        package_name: pkg.clone(),
-                        app_version: req.app_version.clone(),
-                        android_version: req.android_version.clone(),
-                        from_screen: None,
-                        from_screen_id: None,
-                        to_screen: to_snap,
-                        to_screen_id: None,
-                        expected_screen_id: step.expected_screen_id.clone(),
-                        transition_id: None,
-                        action_type: step.action_type.clone(),
-                        selector: resolved_selector,
-                        action_payload: resolved_params,
-                        outcome_kind,
-                        duration_ms,
-                        recovery_ms,
-                        repeatable: step.repeatable,
-                        is_dangerous: step.is_dangerous,
-                        is_relaunch: step.action_type == "launch_app",
-                        context: json!({
-                            "flow_id": owner_flow_id,
-                            "step_name": step.name,
-                        }),
-                        observed_at: Some(Utc::now()),
-                    })
+                    .record_observation_with_secrets(
+                        &ScreenObservation {
+                            id: None,
+                            user_uuid_id: req.user_uuid_id.clone(),
+                            run_id: Some(plan.run_id.clone()),
+                            device_id: Some(req.device_id.clone()),
+                            package_name: pkg.clone(),
+                            app_version: req.app_version.clone(),
+                            android_version: req.android_version.clone(),
+                            from_screen: None,
+                            from_screen_id: None,
+                            to_screen: to_snap,
+                            to_screen_id: None,
+                            expected_screen_id: step.expected_screen_id.clone(),
+                            transition_id: None,
+                            action_type: step.action_type.clone(),
+                            selector: resolved_selector,
+                            action_payload: resolved_params,
+                            outcome_kind,
+                            duration_ms,
+                            recovery_ms,
+                            repeatable: step.repeatable,
+                            is_dangerous: step.is_dangerous,
+                            is_relaunch: step.action_type == "launch_app",
+                            context: json!({
+                                "flow_id": owner_flow_id,
+                                "step_name": step.name,
+                            }),
+                            observed_at: Some(Utc::now()),
+                        },
+                        owner_secrets,
+                    )
                     .await?;
 
                 let step_failed = matches!(
@@ -1912,8 +2307,14 @@ impl FlowService {
                     error_message: err_msg,
                 };
 
-                self.record_run_step(&plan.run_id, Some(&step.id), &outcome, Utc::now())
-                    .await?;
+                self.record_run_step(
+                    &plan.run_id,
+                    Some(&step.id),
+                    &outcome,
+                    owner_secrets,
+                    Utc::now(),
+                )
+                .await?;
 
                 if step_failed {
                     failed_step = Some(outcome);
@@ -1949,10 +2350,52 @@ impl FlowService {
             error_message: failed_step.as_ref().and_then(|f| f.error_message.clone()),
         };
 
-        self.finalize_run_record(&plan.run_id, &result, Utc::now())
+        self.finalize_run_record(&plan.run_id, &result, &all_secrets, Utc::now())
             .await?;
 
         Ok(result)
+    }
+
+    async fn verify_or_switch_app(
+        &self,
+        driver: &dyn DeviceDriver,
+        device_id: &str,
+        target_package: &str,
+        flow_id: &str,
+        global_step_order: &mut i32,
+        current_step_order: &mut Option<i32>,
+    ) -> Result<(), ExecutedStepOutcome> {
+        let active_pkg = driver.current_app_package(device_id).await.unwrap_or(None);
+        if active_pkg.as_deref() == Some(target_package) {
+            return Ok(());
+        }
+
+        let _ = driver.launch_app(device_id, target_package).await;
+        let verified_pkg = driver.current_app_package(device_id).await.unwrap_or(None);
+        if verified_pkg.as_deref() == Some(target_package) {
+            return Ok(());
+        }
+
+        let msg = format!(
+            "failed to verify target app '{target_package}' opened before running child flow '{flow_id}' (active={verified_pkg:?})"
+        );
+        *global_step_order += 1;
+        *current_step_order = Some(*global_step_order);
+        Err(ExecutedStepOutcome {
+            step_order: *global_step_order,
+            child_flow_id: Some(flow_id.to_owned()),
+            package_name: target_package.to_owned(),
+            step_name: format!("switch_to_{target_package}"),
+            action_type: "launch_app".to_owned(),
+            status: "failed".to_owned(),
+            outcome_kind: ActionOutcomeKind::WrongScreen,
+            screen_id: None,
+            duration_ms: 0,
+            wait_elapsed_ms: 0,
+            observation_id: None,
+            error_code: Some("app_switch_verification_failed".to_owned()),
+            error_message: Some(msg),
+        })
     }
 
     fn expand_flow_steps<'a>(
@@ -1985,6 +2428,9 @@ impl FlowService {
         req: &NavigateRouteRequest,
         driver: &dyn DeviceDriver,
     ) -> Result<SingleRequestExecutionResult, FlowError> {
+        const MAX_REPLANS: usize = 3;
+        const MAX_RETRY_ATTEMPTS: usize = 3;
+
         if req.device_id.trim().is_empty() {
             return Err(FlowError::Validation("device_id is required".to_owned()));
         }
@@ -2012,208 +2458,244 @@ impl FlowService {
         let mut failed_step: Option<ExecutedStepOutcome> = None;
         let mut total_duration_ms = 0_i64;
         let mut current_step_order = None;
+        let mut step_order_counter = 0_i32;
+        let mut replans_used = 0_usize;
+        let mut remaining_steps: VecDeque<PlannedStep> = plan.selected_steps.into_iter().collect();
 
-        for (idx, step) in plan.selected_steps.iter().enumerate() {
-            let order = (idx + 1) as i32;
-            current_step_order = Some(order);
-
-            self.update_run_progress(
-                &run_id,
-                Some(&plan.package_name),
-                None,
-                current_step_order,
-                Utc::now(),
-            )
-            .await?;
+        'route_loop: while let Some(step) = remaining_steps.pop_front() {
+            let max_attempts = if step.auto_retry_allowed {
+                MAX_RETRY_ATTEMPTS
+            } else {
+                1
+            };
 
             let expected_screen = self.recording.get_screen(&step.to_screen_id).await?;
-            let ack = driver
-                .execute_action(
-                    &req.device_id,
-                    &plan.package_name,
-                    &step.action_type,
-                    &step.selector,
-                    &json!({}),
-                )
-                .await;
+            let timeout = req.timeout_ms_per_step.unwrap_or(10_000).max(10) as u64;
 
-            let (
-                outcome_kind,
-                to_snap,
-                duration_ms,
-                wait_elapsed_ms,
-                recovery_ms,
-                err_code,
-                err_msg,
-            ) = match ack {
-                Err(err) => (
-                    ActionOutcomeKind::Unknown,
+            for attempt in 1..=max_attempts {
+                step_order_counter += 1;
+                current_step_order = Some(step_order_counter);
+
+                self.update_run_progress(
+                    &run_id,
+                    Some(&plan.package_name),
                     None,
-                    1_i64,
-                    0_i64,
-                    0_i64,
-                    Some("driver_command_failed".to_owned()),
-                    Some(err.to_string()),
-                ),
-                Ok(ack) => {
-                    if let Some(ref exp_screen) = expected_screen {
-                        if let Some(ref snap) = ack.immediate_screen {
-                            if match_screen(snap, std::slice::from_ref(exp_screen)).is_some() {
-                                (
-                                    ActionOutcomeKind::ConfirmedArrival,
-                                    Some(snap.clone()),
-                                    ack.duration_ms,
-                                    0_i64,
-                                    0_i64,
-                                    None,
-                                    None,
-                                )
+                    current_step_order,
+                    Utc::now(),
+                )
+                .await?;
+
+                let ack = driver
+                    .execute_action(
+                        &req.device_id,
+                        &plan.package_name,
+                        &step.action_type,
+                        &step.selector,
+                        &json!({}),
+                    )
+                    .await;
+
+                let (
+                    outcome_kind,
+                    to_snap,
+                    duration_ms,
+                    wait_elapsed_ms,
+                    recovery_ms,
+                    err_code,
+                    err_msg,
+                ) = match ack {
+                    Err(err) => (
+                        ActionOutcomeKind::Unknown,
+                        None,
+                        1_i64,
+                        0_i64,
+                        0_i64,
+                        Some("driver_command_failed".to_owned()),
+                        Some(err.to_string()),
+                    ),
+                    Ok(ack) => {
+                        if let Some(ref exp_screen) = expected_screen {
+                            if let Some(ref snap) = ack.immediate_screen {
+                                if match_screen(snap, std::slice::from_ref(exp_screen)).is_some() {
+                                    (
+                                        ActionOutcomeKind::ConfirmedArrival,
+                                        Some(snap.clone()),
+                                        ack.duration_ms,
+                                        0_i64,
+                                        0_i64,
+                                        None,
+                                        None,
+                                    )
+                                } else {
+                                    (
+                                        ActionOutcomeKind::WrongScreen,
+                                        Some(snap.clone()),
+                                        ack.duration_ms,
+                                        0_i64,
+                                        ack.recovery_ms,
+                                        Some("wrong_screen".to_owned()),
+                                        Some("navigation step arrived on wrong screen".to_owned()),
+                                    )
+                                }
                             } else {
-                                (
-                                    ActionOutcomeKind::WrongScreen,
-                                    Some(snap.clone()),
-                                    ack.duration_ms,
-                                    0_i64,
-                                    ack.recovery_ms,
-                                    Some("wrong_screen".to_owned()),
-                                    Some("navigation step arrived on wrong screen".to_owned()),
+                                match wait_for_expected_screen(
+                                    driver,
+                                    &req.device_id,
+                                    &plan.package_name,
+                                    exp_screen,
+                                    timeout,
+                                    10,
                                 )
+                                .await
+                                {
+                                    WaitScreenOutcome::Matched {
+                                        snapshot,
+                                        elapsed_ms,
+                                        ..
+                                    } => (
+                                        ActionOutcomeKind::ConfirmedArrival,
+                                        Some(snapshot),
+                                        ack.duration_ms + elapsed_ms,
+                                        elapsed_ms,
+                                        0_i64,
+                                        None,
+                                        None,
+                                    ),
+                                    WaitScreenOutcome::WrongScreen {
+                                        snapshot,
+                                        elapsed_ms,
+                                        ..
+                                    } => (
+                                        ActionOutcomeKind::WrongScreen,
+                                        Some(snapshot),
+                                        ack.duration_ms + elapsed_ms,
+                                        elapsed_ms,
+                                        ack.recovery_ms,
+                                        Some("wrong_screen".to_owned()),
+                                        Some("bounded wait ended on wrong screen".to_owned()),
+                                    ),
+                                    WaitScreenOutcome::Timeout { elapsed_ms, .. } => (
+                                        ActionOutcomeKind::Unknown,
+                                        None,
+                                        ack.duration_ms + elapsed_ms,
+                                        elapsed_ms,
+                                        ack.recovery_ms,
+                                        Some("expected_screen_timeout".to_owned()),
+                                        Some("timed out waiting for expected screen".to_owned()),
+                                    ),
+                                }
                             }
                         } else {
-                            let timeout = req.timeout_ms_per_step.unwrap_or(200).max(10) as u64;
-                            match wait_for_expected_screen(
-                                driver,
-                                &req.device_id,
-                                &plan.package_name,
-                                exp_screen,
-                                timeout,
-                                10,
+                            (
+                                ActionOutcomeKind::CommandSent,
+                                ack.immediate_screen,
+                                ack.duration_ms,
+                                0_i64,
+                                0_i64,
+                                None,
+                                None,
                             )
-                            .await
-                            {
-                                WaitScreenOutcome::Matched {
-                                    snapshot,
-                                    elapsed_ms,
-                                    ..
-                                } => (
-                                    ActionOutcomeKind::ConfirmedArrival,
-                                    Some(snapshot),
-                                    ack.duration_ms + elapsed_ms,
-                                    elapsed_ms,
-                                    0_i64,
-                                    None,
-                                    None,
-                                ),
-                                WaitScreenOutcome::WrongScreen {
-                                    snapshot,
-                                    elapsed_ms,
-                                    ..
-                                } => (
-                                    ActionOutcomeKind::WrongScreen,
-                                    Some(snapshot),
-                                    ack.duration_ms + elapsed_ms,
-                                    elapsed_ms,
-                                    ack.recovery_ms,
-                                    Some("wrong_screen".to_owned()),
-                                    Some("bounded wait ended on wrong screen".to_owned()),
-                                ),
-                                WaitScreenOutcome::Timeout { elapsed_ms, .. } => (
-                                    ActionOutcomeKind::Unknown,
-                                    None,
-                                    ack.duration_ms + elapsed_ms,
-                                    elapsed_ms,
-                                    ack.recovery_ms,
-                                    Some("expected_screen_timeout".to_owned()),
-                                    Some("timed out waiting for expected screen".to_owned()),
-                                ),
-                            }
                         }
+                    }
+                };
+
+                total_duration_ms += duration_ms;
+
+                let obs_res = self
+                    .recording
+                    .record_observation(&ScreenObservation {
+                        id: None,
+                        user_uuid_id: req.user_uuid_id.clone(),
+                        run_id: Some(run_id.clone()),
+                        device_id: Some(req.device_id.clone()),
+                        package_name: plan.package_name.clone(),
+                        app_version: req.plan_request.app_version.clone(),
+                        android_version: req.plan_request.android_version.clone(),
+                        from_screen: None,
+                        from_screen_id: Some(step.from_screen_id.clone()),
+                        to_screen: to_snap,
+                        to_screen_id: None,
+                        expected_screen_id: Some(step.to_screen_id.clone()),
+                        transition_id: if step.transition_id.starts_with("relaunch:") {
+                            None
+                        } else {
+                            Some(step.transition_id.clone())
+                        },
+                        action_type: step.action_type.clone(),
+                        selector: step.selector.clone(),
+                        action_payload: json!({}),
+                        outcome_kind,
+                        duration_ms,
+                        recovery_ms,
+                        repeatable: step.repeatable,
+                        is_dangerous: step.is_dangerous,
+                        is_relaunch: step.is_relaunch,
+                        context: json!({
+                            "planner_version": plan.planner_version,
+                            "scorer_version": plan.scorer_version,
+                            "attempt": attempt,
+                            "replans_used": replans_used,
+                        }),
+                        observed_at: Some(Utc::now()),
+                    })
+                    .await?;
+
+                let failed = matches!(
+                    outcome_kind,
+                    ActionOutcomeKind::WrongScreen | ActionOutcomeKind::Unknown
+                );
+
+                let outcome = ExecutedStepOutcome {
+                    step_order: step_order_counter,
+                    child_flow_id: None,
+                    package_name: plan.package_name.clone(),
+                    step_name: step.transition_id.clone(),
+                    action_type: step.action_type.clone(),
+                    status: if failed {
+                        "failed".to_owned()
                     } else {
-                        (
-                            ActionOutcomeKind::CommandSent,
-                            ack.immediate_screen,
-                            ack.duration_ms,
-                            0_i64,
-                            0_i64,
-                            None,
-                            None,
-                        )
+                        "completed".to_owned()
+                    },
+                    outcome_kind,
+                    screen_id: obs_res.to_screen.as_ref().map(|s| s.id.clone()),
+                    duration_ms,
+                    wait_elapsed_ms,
+                    observation_id: Some(obs_res.observation.id),
+                    error_code: err_code,
+                    error_message: err_msg,
+                };
+
+                self.record_run_step(&run_id, None, &outcome, &[], Utc::now())
+                    .await?;
+
+                if !failed {
+                    completed_steps.push(outcome);
+                    continue 'route_loop;
+                }
+
+                if outcome_kind == ActionOutcomeKind::WrongScreen
+                    && replans_used < MAX_REPLANS
+                    && let Some(ref observed_id) = outcome.screen_id
+                {
+                    if observed_id == &req.plan_request.destination_screen_id {
+                        completed_steps.push(outcome);
+                        break 'route_loop;
+                    }
+                    let mut replan_req = req.plan_request.clone();
+                    replan_req.current_screen_id = observed_id.clone();
+                    if let Ok(new_plan) = self.plan_route(&replan_req).await {
+                        replans_used += 1;
+                        remaining_steps = new_plan.selected_steps.into_iter().collect();
+                        continue 'route_loop;
                     }
                 }
-            };
 
-            total_duration_ms += duration_ms;
+                if attempt < max_attempts {
+                    continue;
+                }
 
-            let obs_res = self
-                .recording
-                .record_observation(&ScreenObservation {
-                    id: None,
-                    user_uuid_id: req.user_uuid_id.clone(),
-                    run_id: Some(run_id.clone()),
-                    device_id: Some(req.device_id.clone()),
-                    package_name: plan.package_name.clone(),
-                    app_version: req.plan_request.app_version.clone(),
-                    android_version: req.plan_request.android_version.clone(),
-                    from_screen: None,
-                    from_screen_id: Some(step.from_screen_id.clone()),
-                    to_screen: to_snap,
-                    to_screen_id: None,
-                    expected_screen_id: Some(step.to_screen_id.clone()),
-                    transition_id: if step.transition_id.starts_with("relaunch:") {
-                        None
-                    } else {
-                        Some(step.transition_id.clone())
-                    },
-                    action_type: step.action_type.clone(),
-                    selector: step.selector.clone(),
-                    action_payload: json!({}),
-                    outcome_kind,
-                    duration_ms,
-                    recovery_ms,
-                    repeatable: step.repeatable,
-                    is_dangerous: step.is_dangerous,
-                    is_relaunch: step.is_relaunch,
-                    context: json!({
-                        "planner_version": plan.planner_version,
-                        "scorer_version": plan.scorer_version,
-                    }),
-                    observed_at: Some(Utc::now()),
-                })
-                .await?;
-
-            let failed = matches!(
-                outcome_kind,
-                ActionOutcomeKind::WrongScreen | ActionOutcomeKind::Unknown
-            );
-
-            let outcome = ExecutedStepOutcome {
-                step_order: order,
-                child_flow_id: None,
-                package_name: plan.package_name.clone(),
-                step_name: step.transition_id.clone(),
-                action_type: step.action_type.clone(),
-                status: if failed {
-                    "failed".to_owned()
-                } else {
-                    "completed".to_owned()
-                },
-                outcome_kind,
-                screen_id: obs_res.to_screen.as_ref().map(|s| s.id.clone()),
-                duration_ms,
-                wait_elapsed_ms,
-                observation_id: Some(obs_res.observation.id),
-                error_code: err_code,
-                error_message: err_msg,
-            };
-
-            self.record_run_step(&run_id, None, &outcome, Utc::now())
-                .await?;
-
-            if failed {
                 failed_step = Some(outcome);
-                break;
-            } else {
-                completed_steps.push(outcome);
+                break 'route_loop;
             }
         }
 
@@ -2240,7 +2722,7 @@ impl FlowService {
             error_message: failed_step.as_ref().and_then(|f| f.error_message.clone()),
         };
 
-        self.finalize_run_record(&run_id, &result, Utc::now())
+        self.finalize_run_record(&run_id, &result, &[], Utc::now())
             .await?;
 
         Ok(result)
@@ -2252,27 +2734,29 @@ impl FlowService {
         run_id: &str,
         user_uuid_id: Option<&str>,
         flow_id: Option<&str>,
-        _device_id: Option<&str>,
+        device_id: Option<&str>,
         planner_version: Option<&str>,
         scorer_version: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<(), FlowError> {
         match &self.db {
             DbPool::Sqlite(pool) => {
-                let ts = now.to_rfc3339();
+                let ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
                 sqlx::query(
                     r#"
                     INSERT INTO runs (
-                        id, user_uuid_id, flow_id, status, trigger_source,
-                        planner_version, scorer_version, started_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, 'running', 'api', ?, ?, ?, ?, ?)
+                        id, user_uuid_id, flow_id, device_id, status, trigger_source,
+                        planner_version, scorer_version, started_at, heartbeat_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'running', 'api', ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(run_id)
                 .bind(user_uuid_id)
                 .bind(flow_id)
+                .bind(device_id)
                 .bind(planner_version)
                 .bind(scorer_version)
+                .bind(&ts)
                 .bind(&ts)
                 .bind(&ts)
                 .bind(&ts)
@@ -2283,16 +2767,18 @@ impl FlowService {
                 sqlx::query(
                     r#"
                     INSERT INTO runs (
-                        id, user_uuid_id, flow_id, status, trigger_source,
-                        planner_version, scorer_version, started_at, created_at, updated_at
-                    ) VALUES ($1, $2, $3, 'running', 'api', $4, $5, $6, $7, $8)
+                        id, user_uuid_id, flow_id, device_id, status, trigger_source,
+                        planner_version, scorer_version, started_at, heartbeat_at, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, 'running', 'api', $5, $6, $7, $8, $9, $10)
                     "#,
                 )
                 .bind(run_id)
                 .bind(user_uuid_id)
                 .bind(flow_id)
+                .bind(device_id)
                 .bind(planner_version)
                 .bind(scorer_version)
+                .bind(now)
                 .bind(now)
                 .bind(now)
                 .bind(now)
@@ -2313,18 +2799,20 @@ impl FlowService {
     ) -> Result<(), FlowError> {
         match &self.db {
             DbPool::Sqlite(pool) => {
+                let ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
                 sqlx::query(
                     r#"
                     UPDATE runs
                     SET current_app = ?, current_child_flow_id = ?,
-                        current_step_order = ?, updated_at = ?
+                        current_step_order = ?, heartbeat_at = ?, updated_at = ?
                     WHERE id = ?
                     "#,
                 )
                 .bind(current_app_package)
                 .bind(current_child_flow_id)
                 .bind(current_step_order.map(|v| v as i64))
-                .bind(now.to_rfc3339())
+                .bind(&ts)
+                .bind(&ts)
                 .bind(run_id)
                 .execute(pool)
                 .await?;
@@ -2334,13 +2822,14 @@ impl FlowService {
                     r#"
                     UPDATE runs
                     SET current_app = $1, current_child_flow_id = $2,
-                        current_step_order = $3, updated_at = $4
-                    WHERE id = $5
+                        current_step_order = $3, heartbeat_at = $4, updated_at = $5
+                    WHERE id = $6
                     "#,
                 )
                 .bind(current_app_package)
                 .bind(current_child_flow_id)
                 .bind(current_step_order)
+                .bind(now)
                 .bind(now)
                 .bind(run_id)
                 .execute(pool)
@@ -2355,10 +2844,20 @@ impl FlowService {
         run_id: &str,
         flow_step_id: Option<&str>,
         outcome: &ExecutedStepOutcome,
+        secrets: &[String],
         now: DateTime<Utc>,
     ) -> Result<(), FlowError> {
         let step_id = Uuid::new_v4().to_string();
-        let output = serde_json::to_value(outcome).unwrap_or_else(|_| json!({}));
+        let extra = if secrets.is_empty() {
+            None
+        } else {
+            Some(Redactor::from_secrets(secrets.to_vec()))
+        };
+        let output = redact_json_value(
+            &serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
+            &self.redactor,
+            extra.as_ref(),
+        );
 
         match &self.db {
             DbPool::Sqlite(pool) => {
@@ -2432,9 +2931,19 @@ impl FlowService {
         &self,
         run_id: &str,
         result: &SingleRequestExecutionResult,
+        secrets: &[String],
         now: DateTime<Utc>,
     ) -> Result<(), FlowError> {
-        let result_val = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+        let extra = if secrets.is_empty() {
+            None
+        } else {
+            Some(Redactor::from_secrets(secrets.to_vec()))
+        };
+        let result_val = redact_json_value(
+            &serde_json::to_value(result).unwrap_or_else(|_| json!({})),
+            &self.redactor,
+            extra.as_ref(),
+        );
 
         match &self.db {
             DbPool::Sqlite(pool) => {

@@ -8,22 +8,28 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::core::logs;
+use crate::dal::local::adb::{WifiConnectRequest, WifiPairRequest};
 use crate::dal::remote::CloudClient;
 use crate::domain::models::device::{
-    CreateDeviceGroupRequest as LocalCreateDeviceGroupRequest,
-    UpdateAllocationPolicyRequest as LocalUpdateAllocationPolicyRequest,
+    ConfirmIdentityRequest, CreateDeviceGroupRequest as LocalCreateDeviceGroupRequest,
+    DeviceActionRequest, UpdateAllocationPolicyRequest as LocalUpdateAllocationPolicyRequest,
     UpdateDeviceGroupRequest as LocalUpdateDeviceGroupRequest,
 };
 use crate::domain::models::queue::{
-    AnswerDecisionRequest as LocalAnswerDecisionRequest, ListDecisionsQuery, ListRunsQuery,
-    PauseRunRequest, ResumeRunRequest, SubmitRunRequest,
+    AnswerDecisionRequest as LocalAnswerDecisionRequest, CreateInputSetRequest, ListDecisionsQuery,
+    ListInputSetsQuery, ListRunsQuery, PauseRunRequest, ResumeRunRequest, SubmitFeedbackRequest,
+    SubmitRunRequest, UpdateInputSetRequest, UpdateQueueSettingsRequest,
 };
 use crate::domain::models::{
-    CloudCommandView, CloudDecisionReport, CloudDeviceGroupReport, CloudDeviceReport,
-    CloudHeartbeatRequest, CloudRunReport, CloudStatsReport, CommandResultRequest,
+    BenchmarkTaskSpec, CloudCommandView, CloudDecisionReport, CloudDeviceGroupReport,
+    CloudDeviceReport, CloudEngineCatalog, CloudHeartbeatRequest, CloudRunReport, CloudStatsReport,
+    CommandResultRequest, ComposeRunRequest, CreateFlowRequest, CreateSharedStepRequest,
+    ExecuteFlowRequest, NavigateRouteRequest, RoutePlanRequest, UpdateFlowRequest,
 };
 use crate::domain::services::LocalCloudService;
 use crate::domain::services::devices::{DeviceService, DeviceServiceError};
+use crate::domain::services::flows::{AdbDeviceDriver, FlowError, FlowService};
+use crate::domain::services::planner::{PlannerError, run_planner_benchmark};
 use crate::domain::services::queue::{QueueError, QueueService};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -319,11 +325,16 @@ impl CloudSyncTask {
     }
 }
 
+const DEFAULT_SNAPSHOT_PAGE_SIZE: i64 = 200;
+const MAX_SNAPSHOT_RUNS: usize = 5000;
+
 #[derive(Clone)]
 pub struct EngineSnapshotProvider {
     devices: DeviceService,
     queue: QueueService,
+    flows: FlowService,
     engine_version: String,
+    page_size: i64,
 }
 
 impl EngineSnapshotProvider {
@@ -332,11 +343,19 @@ impl EngineSnapshotProvider {
         queue: QueueService,
         engine_version: impl Into<String>,
     ) -> Self {
+        let flows = FlowService::new(devices.db().clone());
         Self {
             devices,
             queue,
+            flows,
             engine_version: engine_version.into(),
+            page_size: DEFAULT_SNAPSHOT_PAGE_SIZE,
         }
+    }
+
+    pub fn with_page_size(mut self, page_size: i64) -> Self {
+        self.page_size = page_size.clamp(1, 500);
+        self
     }
 }
 
@@ -347,19 +366,33 @@ impl HeartbeatSnapshotProvider for EngineSnapshotProvider {
             let groups = self.devices.list_device_groups().await.unwrap_or_default();
             let policy = self.devices.get_allocation_policy().await.ok();
             let capacity = self.devices.host_capacity().await.ok();
+            let emulators = self.devices.list_emulators().await.ok();
             let queue_status = self.queue.get_queue_status().await.ok();
-            let runs = self
-                .queue
-                .list_runs(ListRunsQuery {
-                    limit: Some(50),
-                    ..Default::default()
-                })
-                .await
-                .unwrap_or_default();
+
+            let mut runs = Vec::new();
+            let mut offset = 0i64;
+            loop {
+                let page = self
+                    .queue
+                    .list_runs(ListRunsQuery {
+                        limit: Some(self.page_size),
+                        offset: Some(offset),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_or_default();
+                let count = page.len();
+                runs.extend(page);
+                if count < self.page_size as usize || runs.len() >= MAX_SNAPSHOT_RUNS {
+                    break;
+                }
+                offset += count as i64;
+            }
+
             let decisions = self
                 .queue
                 .list_decisions(ListDecisionsQuery {
-                    limit: Some(50),
+                    limit: Some(500),
                     ..Default::default()
                 })
                 .await
@@ -401,12 +434,24 @@ impl HeartbeatSnapshotProvider for EngineSnapshotProvider {
 
             let mut run_reports = Vec::with_capacity(runs.len());
             for r in runs {
-                let progress_percent = self
-                    .queue
-                    .get_run_progress(&r.id)
-                    .await
+                let progress_val = self.queue.get_run_progress(&r.id).await.ok();
+                let progress_percent = progress_val
+                    .as_ref()
                     .map(|p| p.progress_percent as i32)
                     .unwrap_or(0);
+                let progress = progress_val.and_then(|p| serde_json::to_value(p).ok());
+                let steps = self.queue.get_run_steps(&r.id).await.ok().map(|items| {
+                    items
+                        .into_iter()
+                        .filter_map(|item| serde_json::to_value(item).ok())
+                        .collect()
+                });
+                let events = self.queue.get_run_events(&r.id).await.ok().map(|items| {
+                    items
+                        .into_iter()
+                        .filter_map(|item| serde_json::to_value(item).ok())
+                        .collect()
+                });
                 run_reports.push(CloudRunReport {
                     run_id: r.id,
                     flow_id: r.flow_id,
@@ -418,6 +463,9 @@ impl HeartbeatSnapshotProvider for EngineSnapshotProvider {
                         "device_group_id": r.device_group_id,
                         "pause_reason": r.pause_reason,
                     }),
+                    progress,
+                    steps,
+                    events,
                     started_at: r.started_at,
                     finished_at: r.finished_at,
                 });
@@ -449,6 +497,71 @@ impl HeartbeatSnapshotProvider for EngineSnapshotProvider {
                 ),
                 None => (0, 0, None),
             };
+
+            let host_capacity_json = capacity
+                .as_ref()
+                .and_then(|c| serde_json::to_value(c).ok())
+                .unwrap_or(Value::Null);
+            let emulators_json = emulators
+                .as_ref()
+                .and_then(|e| serde_json::to_value(e).ok())
+                .unwrap_or(Value::Null);
+            let queue_settings_json = queue_status
+                .as_ref()
+                .and_then(|q| serde_json::to_value(q).ok())
+                .unwrap_or(Value::Null);
+
+            let flows_catalog: Vec<Value> = self
+                .flows
+                .list_flows(None, None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|f| serde_json::to_value(f).ok())
+                .collect();
+            let steps_catalog: Vec<Value> = self
+                .flows
+                .list_shared_steps(None, None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| serde_json::to_value(s).ok())
+                .collect();
+            let screens_catalog: Vec<Value> = self
+                .flows
+                .recording()
+                .list_screens(None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| serde_json::to_value(s).ok())
+                .collect();
+            let transitions_catalog: Vec<Value> = self
+                .flows
+                .recording()
+                .list_transitions(None, None)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|t| serde_json::to_value(t).ok())
+                .collect();
+            let observations_catalog: Vec<Value> = self
+                .flows
+                .recording()
+                .list_observations(None, None, 200)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|o| serde_json::to_value(o).ok())
+                .collect();
+            let input_sets_catalog: Vec<Value> = self
+                .queue
+                .list_input_sets(ListInputSetsQuery::default())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|i| serde_json::to_value(i).ok())
+                .collect();
 
             let stats = capacity.map(|cap| CloudStatsReport {
                 cpu_percent: cap.cpu_percent,
@@ -485,6 +598,17 @@ impl HeartbeatSnapshotProvider for EngineSnapshotProvider {
                 runs: Some(run_reports),
                 decisions: Some(decision_reports),
                 stats,
+                catalog: Some(CloudEngineCatalog {
+                    emulators: emulators_json,
+                    host_capacity: host_capacity_json,
+                    queue_settings: queue_settings_json,
+                    flows: flows_catalog,
+                    steps: steps_catalog,
+                    screens: screens_catalog,
+                    transitions: transitions_catalog,
+                    observations: observations_catalog,
+                    input_sets: input_sets_catalog,
+                }),
             }
         })
     }
@@ -494,11 +618,17 @@ impl HeartbeatSnapshotProvider for EngineSnapshotProvider {
 pub struct EngineRemoteCommandHandler {
     devices: DeviceService,
     queue: QueueService,
+    flows: FlowService,
 }
 
 impl EngineRemoteCommandHandler {
     pub fn new(devices: DeviceService, queue: QueueService) -> Self {
-        Self { devices, queue }
+        let flows = FlowService::new(devices.db().clone());
+        Self {
+            devices,
+            queue,
+            flows,
+        }
     }
 }
 
@@ -515,6 +645,27 @@ fn map_device_err(err: DeviceServiceError) -> CommandExecutionOutcome {
 
 fn map_queue_err(err: QueueError) -> CommandExecutionOutcome {
     CommandExecutionOutcome::failed(err.code(), err.to_string())
+}
+
+fn map_flow_err(err: FlowError) -> CommandExecutionOutcome {
+    let code = match &err {
+        FlowError::Validation(_) => "validation_error",
+        FlowError::MissingRequiredInputs { .. } => "missing_required_inputs",
+        FlowError::NotFound(_) => "resource_not_found",
+        FlowError::Conflict(_) => "resource_conflict",
+        FlowError::Planner(_) => "planner_error",
+        FlowError::Recording(_) => "recording_error",
+        FlowError::Database(_) => "database_error",
+    };
+    CommandExecutionOutcome::failed(code, err.to_string())
+}
+
+fn map_planner_err(err: PlannerError) -> CommandExecutionOutcome {
+    let code = match &err {
+        PlannerError::Validation(_) => "validation_error",
+        PlannerError::NoRouteFound { .. } => "route_not_found_in_graph",
+    };
+    CommandExecutionOutcome::failed(code, err.to_string())
 }
 
 fn required_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, CommandExecutionOutcome> {
@@ -644,6 +795,305 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                         Err(err) => map_device_err(err),
                     }
                 }
+                "discover_devices" => match self.devices.discover_devices(owner).await {
+                    Ok(res) => CommandExecutionOutcome::succeeded(
+                        serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                    ),
+                    Err(err) => map_device_err(err),
+                },
+                "pair_wifi" => {
+                    let req: WifiPairRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid pair_wifi payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.devices.pair_wifi(&req).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_device_err(err),
+                    }
+                }
+                "connect_wifi" => {
+                    let req: WifiConnectRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid connect_wifi payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.devices.connect_wifi(&req).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_device_err(err),
+                    }
+                }
+                "confirm_device_identity" => {
+                    let device_id = match required_str(payload, "device_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let req: ConfirmIdentityRequest = match serde_json::from_value(payload.clone())
+                    {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid confirm_device_identity payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.devices.confirm_identity(device_id, &req).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_device_err(err),
+                    }
+                }
+                "execute_device_action" => {
+                    let device_id = match required_str(payload, "device_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let req: DeviceActionRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid execute_device_action payload: {err}"),
+                            );
+                        }
+                    };
+                    match self
+                        .devices
+                        .execute_device_action_with_user(device_id, &req, owner)
+                        .await
+                    {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_device_err(err),
+                    }
+                }
+                "start_emulator" => {
+                    let avd = match required_str(payload, "avd") {
+                        Ok(name) => name,
+                        Err(outcome) => return outcome,
+                    };
+                    match self.devices.start_emulator(avd).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_device_err(err),
+                    }
+                }
+                "stop_emulator" => {
+                    let avd = match required_str(payload, "avd") {
+                        Ok(name) => name,
+                        Err(outcome) => return outcome,
+                    };
+                    match self.devices.stop_emulator(avd).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_device_err(err),
+                    }
+                }
+                "create_flow" => {
+                    let req: CreateFlowRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid create_flow payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.flows.create_flow(&req).await {
+                        Ok(flow) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(flow).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "update_flow" => {
+                    let flow_id = match required_str(payload, "flow_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let req: UpdateFlowRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid update_flow payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.flows.update_flow(flow_id, &req).await {
+                        Ok(flow) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(flow).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "delete_flow" => {
+                    let flow_id = match required_str(payload, "flow_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    match self.flows.delete_flow(flow_id).await {
+                        Ok(()) => CommandExecutionOutcome::succeeded(json!({
+                            "flow_id": flow_id,
+                            "deleted": true,
+                        })),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "execute_flow" => {
+                    let flow_id = match required_str(payload, "flow_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let req: ExecuteFlowRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid execute_flow payload: {err}"),
+                            );
+                        }
+                    };
+                    let driver = AdbDeviceDriver::new(self.devices.clone());
+                    match self.flows.execute_flow(flow_id, &req, &driver).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "plan_composed_flows" => {
+                    let req: ComposeRunRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid plan_composed_flows payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.flows.plan_composed_flows(&req).await {
+                        Ok(plan) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(plan).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "execute_composed_flows" => {
+                    let req: ComposeRunRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid execute_composed_flows payload: {err}"),
+                            );
+                        }
+                    };
+                    let driver = AdbDeviceDriver::new(self.devices.clone());
+                    match self.flows.execute_composed_flows(&req, &driver).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "create_step" => {
+                    let req: CreateSharedStepRequest = match serde_json::from_value(payload.clone())
+                    {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid create_step payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.flows.create_shared_step(&req).await {
+                        Ok(step) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(step).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "delete_step" => {
+                    let step_id = match required_str(payload, "step_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    match self.flows.delete_shared_step(step_id).await {
+                        Ok(()) => CommandExecutionOutcome::succeeded(json!({
+                            "step_id": step_id,
+                            "deleted": true,
+                        })),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "plan_route" => {
+                    let req: RoutePlanRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid plan_route payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.flows.plan_route(&req).await {
+                        Ok(plan) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(plan).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "navigate_route" => {
+                    let req: NavigateRouteRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid navigate_route payload: {err}"),
+                            );
+                        }
+                    };
+                    let driver = AdbDeviceDriver::new(self.devices.clone());
+                    match self.flows.navigate_route(&req, &driver).await {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_flow_err(err),
+                    }
+                }
+                "benchmark_routes" => {
+                    let seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(42);
+                    let tasks: Vec<BenchmarkTaskSpec> = payload
+                        .get("tasks")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    match run_planner_benchmark(&tasks, seed) {
+                        Ok(res) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(res).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_planner_err(err),
+                    }
+                }
                 "submit_run" => {
                     let mut req: SubmitRunRequest = match serde_json::from_value(payload.clone()) {
                         Ok(req) => req,
@@ -673,11 +1123,9 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                         Ok(id) => id,
                         Err(outcome) => return outcome,
                     };
-                    match self
-                        .queue
-                        .request_pause(run_id, PauseRunRequest::default())
-                        .await
-                    {
+                    let req: PauseRunRequest =
+                        serde_json::from_value(payload.clone()).unwrap_or_default();
+                    match self.queue.request_pause(run_id, req).await {
                         Ok(run) => CommandExecutionOutcome::succeeded(
                             serde_json::to_value(run).unwrap_or_else(|_| json!({})),
                         ),
@@ -689,11 +1137,9 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                         Ok(id) => id,
                         Err(outcome) => return outcome,
                     };
-                    match self
-                        .queue
-                        .resume_run(run_id, ResumeRunRequest::default())
-                        .await
-                    {
+                    let req: ResumeRunRequest =
+                        serde_json::from_value(payload.clone()).unwrap_or_default();
+                    match self.queue.resume_run(run_id, req).await {
                         Ok(res) => CommandExecutionOutcome::succeeded(
                             serde_json::to_value(res).unwrap_or_else(|_| json!({})),
                         ),
@@ -732,6 +1178,46 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                         Err(err) => map_queue_err(err),
                     }
                 }
+                "reprioritize_run" => {
+                    let run_id = match required_str(payload, "run_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let Some(priority) = payload.get("priority").and_then(Value::as_i64) else {
+                        return CommandExecutionOutcome::failed(
+                            "invalid_command_payload",
+                            "Command payload is missing integer field 'priority'.",
+                        );
+                    };
+                    match self.queue.reprioritize_run(run_id, priority).await {
+                        Ok(run) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(run).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
+                "pause_for_sign_in" => {
+                    let run_id = match required_str(payload, "run_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let reason = payload
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("sign_in_required");
+                    let observed_screen = payload.get("observed_screen");
+                    match self
+                        .queue
+                        .pause_for_sign_in(run_id, reason, observed_screen)
+                        .await
+                    {
+                        Ok((run, notice)) => CommandExecutionOutcome::succeeded(json!({
+                            "run": run,
+                            "pause_notice": notice,
+                        })),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
                 "stop_queue" => {
                     match self
                         .queue
@@ -753,6 +1239,104 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                     ),
                     Err(err) => map_queue_err(err),
                 },
+                "update_queue_settings" => {
+                    let req: UpdateQueueSettingsRequest =
+                        match serde_json::from_value(payload.clone()) {
+                            Ok(req) => req,
+                            Err(err) => {
+                                return CommandExecutionOutcome::failed(
+                                    "invalid_command_payload",
+                                    format!("Invalid update_queue_settings payload: {err}"),
+                                );
+                            }
+                        };
+                    match self
+                        .queue
+                        .update_queue_settings(req.default_decision_wait_seconds)
+                        .await
+                    {
+                        Ok(ctrl) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(ctrl).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
+                "create_input_set" => {
+                    let req: CreateInputSetRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid create_input_set payload: {err}"),
+                            );
+                        }
+                    };
+                    match self
+                        .queue
+                        .create_input_set(req, Some(command.user_uuid_id.clone()))
+                        .await
+                    {
+                        Ok(set) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(set).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
+                "update_input_set" => {
+                    let input_set_id = match required_str(payload, "input_set_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    let req: UpdateInputSetRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid update_input_set payload: {err}"),
+                            );
+                        }
+                    };
+                    match self.queue.update_input_set(input_set_id, req).await {
+                        Ok(set) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(set).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
+                "delete_input_set" => {
+                    let input_set_id = match required_str(payload, "input_set_id") {
+                        Ok(id) => id,
+                        Err(outcome) => return outcome,
+                    };
+                    match self.queue.delete_input_set(input_set_id).await {
+                        Ok(()) => CommandExecutionOutcome::succeeded(json!({
+                            "input_set_id": input_set_id,
+                            "deleted": true,
+                        })),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
+                "submit_feedback" => {
+                    let req: SubmitFeedbackRequest = match serde_json::from_value(payload.clone()) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            return CommandExecutionOutcome::failed(
+                                "invalid_command_payload",
+                                format!("Invalid submit_feedback payload: {err}"),
+                            );
+                        }
+                    };
+                    match self
+                        .queue
+                        .submit_feedback(req, Some(command.user_uuid_id.clone()))
+                        .await
+                    {
+                        Ok(fb) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(fb).unwrap_or_else(|_| json!({})),
+                        ),
+                        Err(err) => map_queue_err(err),
+                    }
+                }
                 "answer_decision" => {
                     let run_id = match required_str(payload, "run_id") {
                         Ok(id) => id,

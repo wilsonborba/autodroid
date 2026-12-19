@@ -7,6 +7,8 @@ set -euo pipefail
 # Linux USB udev rules when authorized.
 
 SCRIPT_NAME="$(basename "$0")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEFAULT_CLOUD_URL="https://api.asodya.com/apps/autodroid/v1"
 PLATFORM_TOOLS_LINUX_URL="https://dl.google.com/android/repository/platform-tools-latest-linux.zip"
 PLATFORM_TOOLS_DARWIN_URL="https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
@@ -396,16 +398,56 @@ install_managed_adb() {
         linux)
             if [[ "$ARCH_KEY" != "x86_64" ]]; then
                 log_warn "Google provides official Linux platform-tools binaries for x86_64 only."
-                log_warn "On Linux $ARCH_KEY, install your distribution package (for example: sudo apt install adb)."
+                log_info "On Linux $ARCH_KEY, falling back to system package manager or PATH check for adb."
                 if [[ "$DRY_RUN" == true ]]; then
-                    FINAL_ADB_PATH="$MANAGED_ADB_PATH"
+                    FINAL_ADB_PATH="${MANAGED_ADB_PATH}"
                     FINAL_ADB_MANAGED=true
-                    FINAL_ADB_VERSION="dry-run-managed-unavailable-arch"
-                    FINAL_ADB_WIFI_PAIRING=false
-                    log_info "[dry-run] Would require compatible platform-tools or distro adb package for Linux $ARCH_KEY."
+                    FINAL_ADB_VERSION="dry-run-linux-${ARCH_KEY}-pkg"
+                    FINAL_ADB_WIFI_PAIRING=true
+                    log_info "[dry-run] Would install system adb package on Linux $ARCH_KEY (apt/dnf/pacman/apk) or verify PATH adb."
                     return 0
                 fi
-                log_err "Cannot install official Linux x86_64 platform-tools on $ARCH_KEY."
+
+                local pkg_installed=false
+                if command -v apt-get >/dev/null 2>&1; then
+                    if [[ "$(id -u)" -eq 0 ]]; then
+                        apt-get update && apt-get install -y adb && pkg_installed=true || true
+                    elif command -v sudo >/dev/null 2>&1; then
+                        sudo apt-get update && sudo apt-get install -y adb && pkg_installed=true || true
+                    fi
+                elif command -v dnf >/dev/null 2>&1; then
+                    if [[ "$(id -u)" -eq 0 ]]; then
+                        dnf install -y android-tools && pkg_installed=true || true
+                    elif command -v sudo >/dev/null 2>&1; then
+                        sudo dnf install -y android-tools && pkg_installed=true || true
+                    fi
+                elif command -v pacman >/dev/null 2>&1; then
+                    if [[ "$(id -u)" -eq 0 ]]; then
+                        pacman -Sy --noconfirm android-tools && pkg_installed=true || true
+                    elif command -v sudo >/dev/null 2>&1; then
+                        sudo pacman -Sy --noconfirm android-tools && pkg_installed=true || true
+                    fi
+                elif command -v apk >/dev/null 2>&1; then
+                    if [[ "$(id -u)" -eq 0 ]]; then
+                        apk add --no-cache android-tools && pkg_installed=true || true
+                    elif command -v sudo >/dev/null 2>&1; then
+                        sudo apk add --no-cache android-tools && pkg_installed=true || true
+                    fi
+                fi
+
+                local sys_adb
+                sys_adb="$(command -v adb 2>/dev/null || true)"
+                if [[ -n "$sys_adb" ]] && check_adb_candidate "$sys_adb"; then
+                    FINAL_ADB_PATH="$DETECTED_ADB_PATH"
+                    FINAL_ADB_MANAGED=false
+                    FINAL_ADB_VERSION="$DETECTED_ADB_VERSION"
+                    FINAL_ADB_WIFI_PAIRING="$DETECTED_ADB_WIFI_PAIRING"
+                    log_info "Using system ADB on Linux $ARCH_KEY (pkg_installed=$pkg_installed): $FINAL_ADB_PATH"
+                    return 0
+                fi
+
+                log_err "Unable to install or locate a working adb binary for Linux $ARCH_KEY."
+                log_err "Install your distribution adb package (e.g. sudo apt install -y adb) and rerun with --adb-mode reuse."
                 exit 1
             fi
             url="$PLATFORM_TOOLS_LINUX_URL"
@@ -781,15 +823,141 @@ EOF
     fi
 }
 
+install_service_binaries() {
+    local bin_dir="$INSTALL_DIR/bin"
+    local installed_any=false
+    local binary_name src candidate
+
+    for binary_name in autodroid-engine autodroid-cloud; do
+        src=""
+        for candidate in \
+            "$REPO_DIR/target/release/$binary_name" \
+            "$REPO_DIR/bin/$binary_name" \
+            "$REPO_DIR/$binary_name"
+        do
+            if [[ -f "$candidate" && -x "$candidate" ]]; then
+                src="$candidate"
+                break
+            fi
+        done
+
+        if [[ -n "$src" ]]; then
+            installed_any=true
+            if [[ "$DRY_RUN" == true ]]; then
+                log_info "[dry-run] Would copy $src to $bin_dir/$binary_name"
+            else
+                mkdir -p "$bin_dir"
+                cp "$src" "$bin_dir/$binary_name"
+                chmod 0755 "$bin_dir/$binary_name"
+                log_info "Installed binary: $bin_dir/$binary_name"
+            fi
+        fi
+    done
+
+    if [[ "$installed_any" == false ]]; then
+        log_info "No prebuilt autodroid-engine/autodroid-cloud binaries found under $REPO_DIR/target/release or $REPO_DIR/bin; build with 'cargo build --release' when ready."
+    fi
+}
+
+render_launchd_plist() {
+    local engine_bin="$INSTALL_DIR/bin/autodroid-engine"
+    cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.asodya.autodroid-engine</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$engine_bin</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$INSTALL_DIR</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOST</key>
+        <string>$BIND_HOST</string>
+        <key>PORT</key>
+        <string>$BIND_PORT</string>
+        <key>AUTODROID_CONFIG_PATH</key>
+        <string>$CONFIG_FILE</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>$INSTALL_DIR/var/autodroid-engine.log</string>
+    <key>StandardErrorPath</key>
+    <string>$INSTALL_DIR/var/autodroid-engine.err.log</string>
+</dict>
+</plist>
+EOF
+}
+
+render_freebsd_rcd() {
+    local engine_bin="$INSTALL_DIR/bin/autodroid-engine"
+    cat <<EOF
+#!/bin/sh
+# PROVIDE: autodroid_engine
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name="autodroid_engine"
+rcvar="autodroid_engine_enable"
+
+load_rc_config \$name
+: \${autodroid_engine_enable:="NO"}
+: \${autodroid_engine_user:="$SERVICE_USER"}
+
+pidfile="/var/run/\${name}.pid"
+command="/usr/sbin/daemon"
+procname="$engine_bin"
+command_args="-f -p \${pidfile} -u \${autodroid_engine_user} \${procname}"
+export HOST="$BIND_HOST"
+export PORT="$BIND_PORT"
+export AUTODROID_CONFIG_PATH="$CONFIG_FILE"
+
+run_rc_command "\$1"
+EOF
+}
+
+write_platform_service_templates() {
+    if [[ "$OS_KEY" == "darwin" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_info "[dry-run] Would write macOS launchd plist template to $INSTALL_DIR/share/com.asodya.autodroid-engine.plist"
+        else
+            mkdir -p "$INSTALL_DIR/share"
+            render_launchd_plist > "$INSTALL_DIR/share/com.asodya.autodroid-engine.plist"
+            chmod 0644 "$INSTALL_DIR/share/com.asodya.autodroid-engine.plist"
+            log_info "Wrote macOS launchd template: $INSTALL_DIR/share/com.asodya.autodroid-engine.plist"
+        fi
+    elif [[ "$OS_KEY" == "freebsd" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_info "[dry-run] Would write FreeBSD rc.d script template to $INSTALL_DIR/share/autodroid_engine"
+        else
+            mkdir -p "$INSTALL_DIR/share"
+            render_freebsd_rcd > "$INSTALL_DIR/share/autodroid_engine"
+            chmod 0755 "$INSTALL_DIR/share/autodroid_engine"
+            log_info "Wrote FreeBSD rc.d template: $INSTALL_DIR/share/autodroid_engine"
+        fi
+    fi
+}
+
 main() {
     parse_args "$@"
     detect_platform
     resolve_default_paths
+    install_service_binaries
     resolve_adb
     configure_linux_udev
     verify_adb_user_access
     select_cloud_mode
     write_config_and_env
+    write_platform_service_templates
 
     log_info "AutoDroid v2 installation completed."
     log_info "Summary: adb_path=$FINAL_ADB_PATH adb_managed=$FINAL_ADB_MANAGED cloud_mode=$CLOUD_MODE"

@@ -493,3 +493,27 @@ async fn engine_http_endpoints_satisfy_asodya_contracts() {
 async fn cloud_http_endpoints_satisfy_asodya_contracts() {
     assert_service_endpoints(ServiceKind::Cloud).await;
 }
+
+#[test]
+fn env_filter_honors_rust_log_and_falls_back_by_environment() {
+    let custom = autodroid::core::logs::build_env_filter_from(Some("info,sqlx=warn"), true);
+    let custom_str = custom.to_string();
+    assert!(
+        custom_str.contains("sqlx=warn") && custom_str.contains("info"),
+        "expected both info and sqlx=warn directives, got '{custom_str}'"
+    );
+    assert_eq!(custom_str, "sqlx=warn,info");
+
+    let dev_fallback = autodroid::core::logs::build_env_filter_from(None, true);
+    assert_eq!(dev_fallback.to_string(), "debug");
+
+    let prod_fallback = autodroid::core::logs::build_env_filter_from(None, false);
+    assert_eq!(prod_fallback.to_string(), "info");
+
+    let blank_fallback = autodroid::core::logs::build_env_filter_from(Some("   "), false);
+    assert_eq!(blank_fallback.to_string(), "info");
+
+    let invalid_fallback =
+        autodroid::core::logs::build_env_filter_from(Some("not=valid=filter!!!"), false);
+    assert_eq!(invalid_fallback.to_string(), "info");
+}
