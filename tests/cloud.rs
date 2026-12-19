@@ -403,7 +403,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     // Owner reads engine, stats, devices, groups, runs, decisions
     let engines_list: Value = http
-        .get(format!("{}/me/engines", cloud.base_url))
+        .get(format!("{}/engines", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -415,7 +415,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     assert_eq!(engines_list["data"][0]["status"], "online");
 
     let stats_json: Value = http
-        .get(format!("{}/me/engines/{engine_id}/stats", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}/stats", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -429,7 +429,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     assert_eq!(stats_json["data"]["cpu_percent"], 24.5);
 
     let devices_json: Value = http
-        .get(format!("{}/me/engines/{engine_id}/devices", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}/devices", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -440,10 +440,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     assert_eq!(devices_json["data"].as_array().expect("array").len(), 2);
 
     let run_detail: Value = http
-        .get(format!(
-            "{}/me/engines/{engine_id}/runs/run-1",
-            cloud.base_url
-        ))
+        .get(format!("{}/engines/{engine_id}/runs/run-1", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -457,7 +454,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     // Owner sends remote commands over HTTP
     let policy_resp = http
         .put(format!(
-            "{}/me/engines/{engine_id}/allocation-policy",
+            "{}/engines/{engine_id}/allocation-policy",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -469,7 +466,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let create_group_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/device-groups",
+            "{}/engines/{engine_id}/device-groups",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -481,7 +478,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let patch_group_resp = http
         .patch(format!(
-            "{}/me/engines/{engine_id}/device-groups/grp-vip",
+            "{}/engines/{engine_id}/device-groups/grp-vip",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -493,7 +490,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let add_member_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/device-groups/grp-vip/members/dev-2",
+            "{}/engines/{engine_id}/device-groups/grp-vip/members/dev-2",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -504,7 +501,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let remove_member_resp = http
         .delete(format!(
-            "{}/me/engines/{engine_id}/device-groups/grp-vip/members/dev-2",
+            "{}/engines/{engine_id}/device-groups/grp-vip/members/dev-2",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -515,7 +512,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let delete_group_resp = http
         .delete(format!(
-            "{}/me/engines/{engine_id}/device-groups/grp-vip",
+            "{}/engines/{engine_id}/device-groups/grp-vip",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -525,7 +522,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     assert_eq!(delete_group_resp.status(), StatusCode::OK);
 
     let create_run_resp = http
-        .post(format!("{}/me/engines/{engine_id}/runs", cloud.base_url))
+        .post(format!("{}/engines/{engine_id}/runs", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .json(&json!({"run_id": "run-2", "flow_id": "flow-apply", "device_id": "dev-1"}))
         .send()
@@ -535,7 +532,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let cancel_run_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/runs/run-2/cancel",
+            "{}/engines/{engine_id}/runs/run-2/cancel",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -546,7 +543,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let pause_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/runs/run-1/pause",
+            "{}/engines/{engine_id}/runs/run-1/pause",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -557,7 +554,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let resume_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/runs/run-1/resume",
+            "{}/engines/{engine_id}/runs/run-1/resume",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -567,10 +564,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     assert_eq!(resume_resp.status(), StatusCode::OK);
 
     let stop_q_resp = http
-        .post(format!(
-            "{}/me/engines/{engine_id}/queue/stop",
-            cloud.base_url
-        ))
+        .post(format!("{}/engines/{engine_id}/queue/stop", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -579,7 +573,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let resume_q_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/queue/resume",
+            "{}/engines/{engine_id}/queue/resume",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -590,7 +584,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let answer_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/runs/run-1/decisions/dec-1/answer",
+            "{}/engines/{engine_id}/runs/run-1/decisions/dec-1/answer",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -622,7 +616,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     // Also verify failed command result acknowledgement and background spawn loop
     let fail_run_resp = http
-        .post(format!("{}/me/engines/{engine_id}/runs", cloud.base_url))
+        .post(format!("{}/engines/{engine_id}/runs", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .json(&json!({"run_id": "run-fail-cmd", "flow_id": "flow-apply"}))
         .send()
@@ -632,7 +626,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let force_stop_resp = http
         .post(format!(
-            "{}/me/engines/{engine_id}/runs/run-fail-cmd/force-stop",
+            "{}/engines/{engine_id}/runs/run-fail-cmd/force-stop",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -667,10 +661,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
     );
 
     let run_after: Value = http
-        .get(format!(
-            "{}/me/engines/{engine_id}/runs/run-1",
-            cloud.base_url
-        ))
+        .get(format!("{}/engines/{engine_id}/runs/run-1", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -682,7 +673,7 @@ async fn full_cloud_enrollment_heartbeat_commands_and_acknowledgement() {
 
     let decisions_after: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/decisions?status=answered",
+            "{}/engines/{engine_id}/decisions?status=answered",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -741,10 +732,7 @@ async fn disconnect_from_either_side_revokes_until_local_reenroll() {
 
     // Case A: Cloud-initiated disconnect
     let cloud_disc = http
-        .post(format!(
-            "{}/me/engines/{engine_id}/disconnect",
-            cloud.base_url
-        ))
+        .post(format!("{}/engines/{engine_id}/disconnect", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -757,7 +745,7 @@ async fn disconnect_from_either_side_revokes_until_local_reenroll() {
     // Cloud rejects remote management while disconnected
     let blocked_policy = http
         .put(format!(
-            "{}/me/engines/{engine_id}/allocation-policy",
+            "{}/engines/{engine_id}/allocation-policy",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -827,7 +815,7 @@ async fn disconnect_from_either_side_revokes_until_local_reenroll() {
     assert_eq!(local_disc_json["data"]["disconnected_by"], "engine");
 
     let cloud_view: Value = http
-        .get(format!("{}/me/engines/{engine_id}", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -840,7 +828,7 @@ async fn disconnect_from_either_side_revokes_until_local_reenroll() {
 
     // Owner delete cleans up engine
     let delete_resp = http
-        .delete(format!("{}/me/engines/{engine_id}", cloud.base_url))
+        .delete(format!("{}/engines/{engine_id}", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -848,7 +836,7 @@ async fn disconnect_from_either_side_revokes_until_local_reenroll() {
     assert_eq!(delete_resp.status(), StatusCode::OK);
 
     let after_del = http
-        .get(format!("{}/me/engines/{engine_id}", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -992,7 +980,7 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     // Missing x-uuid returns 401 Option 2
     let unauth = http
-        .get(format!("{}/me/engines", cloud.base_url))
+        .get(format!("{}/engines", cloud.base_url))
         .send()
         .await
         .expect("missing x-uuid");
@@ -1002,7 +990,7 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     // Owner A enrolls engine
     let enroll_a = http
-        .post(format!("{}/me/engines/enroll", cloud.base_url))
+        .post(format!("{}/engines/enroll", cloud.base_url))
         .header("x-uuid", owner_a)
         .json(&json!({"engine_id": "eng-owner-a", "name": "Owner A Engine"}))
         .send()
@@ -1017,7 +1005,7 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     // Owner B sees empty list
     let list_b: Value = http
-        .get(format!("{}/me/engines", cloud.base_url))
+        .get(format!("{}/engines", cloud.base_url))
         .header("x-uuid", owner_b)
         .send()
         .await
@@ -1029,13 +1017,13 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     // Owner B cannot access or mutate Owner A's engine (403 Forbidden)
     for (method, path) in [
-        ("GET", "/me/engines/eng-owner-a"),
-        ("GET", "/me/engines/eng-owner-a/stats"),
-        ("GET", "/me/engines/eng-owner-a/devices"),
-        ("GET", "/me/engines/eng-owner-a/runs"),
-        ("GET", "/me/engines/eng-owner-a/decisions"),
-        ("POST", "/me/engines/eng-owner-a/disconnect"),
-        ("DELETE", "/me/engines/eng-owner-a"),
+        ("GET", "/engines/eng-owner-a"),
+        ("GET", "/engines/eng-owner-a/stats"),
+        ("GET", "/engines/eng-owner-a/devices"),
+        ("GET", "/engines/eng-owner-a/runs"),
+        ("GET", "/engines/eng-owner-a/decisions"),
+        ("POST", "/engines/eng-owner-a/disconnect"),
+        ("DELETE", "/engines/eng-owner-a"),
     ] {
         let req = match method {
             "GET" => http.get(format!("{}{path}", cloud.base_url)),
@@ -1057,7 +1045,7 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     // Owner B cannot re-enroll Owner A's engine_id
     let hijack = http
-        .post(format!("{}/me/engines/enroll", cloud.base_url))
+        .post(format!("{}/engines/enroll", cloud.base_url))
         .header("x-uuid", owner_b)
         .json(&json!({"engine_id": "eng-owner-a", "name": "Hijack"}))
         .send()
@@ -1095,7 +1083,7 @@ async fn owner_isolation_and_engine_bearer_auth_enforced() {
 
     // Unknown engine returns 404
     let not_found = http
-        .get(format!("{}/me/engines/does-not-exist", cloud.base_url))
+        .get(format!("{}/engines/does-not-exist", cloud.base_url))
         .header("x-uuid", owner_a)
         .send()
         .await
@@ -1113,7 +1101,7 @@ async fn csrf_enrollment_sends_and_auto_extracts_csrf_header() {
     let seen_clone = Arc::clone(&seen_headers);
 
     let mock_gw = Router::new().route(
-        "/me/engines/enroll",
+        "/engines/enroll",
         post(move |headers: HeaderMap| {
             let seen = Arc::clone(&seen_clone);
             async move {
@@ -1264,7 +1252,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     let owner_uuid = "44444444-4444-4444-8444-444444444444";
 
     let enroll: Value = http
-        .post(format!("{}/me/engines/enroll", cloud.base_url))
+        .post(format!("{}/engines/enroll", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .json(&json!({"engine_id": "eng-stale", "name": "Stale Guard"}))
         .send()
@@ -1306,7 +1294,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     // Owner creates a new cloud group, clears grp-local description with null, updates policy, stops queue, and answers decision
     let cg = http
         .post(format!(
-            "{}/me/engines/eng-stale/device-groups",
+            "{}/engines/eng-stale/device-groups",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1318,7 +1306,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
 
     let clear_desc: Value = http
         .patch(format!(
-            "{}/me/engines/eng-stale/device-groups/grp-local",
+            "{}/engines/eng-stale/device-groups/grp-local",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1335,7 +1323,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     );
 
     http.put(format!(
-        "{}/me/engines/eng-stale/allocation-policy",
+        "{}/engines/eng-stale/allocation-policy",
         cloud.base_url
     ))
     .header("x-uuid", owner_uuid)
@@ -1344,17 +1332,14 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     .await
     .expect("update policy");
 
-    http.post(format!(
-        "{}/me/engines/eng-stale/queue/stop",
-        cloud.base_url
-    ))
-    .header("x-uuid", owner_uuid)
-    .send()
-    .await
-    .expect("stop queue");
+    http.post(format!("{}/engines/eng-stale/queue/stop", cloud.base_url))
+        .header("x-uuid", owner_uuid)
+        .send()
+        .await
+        .expect("stop queue");
 
     http.post(format!(
-        "{}/me/engines/eng-stale/runs/run-stale/decisions/dec-stale/answer",
+        "{}/engines/eng-stale/runs/run-stale/decisions/dec-stale/answer",
         cloud.base_url
     ))
     .header("x-uuid", owner_uuid)
@@ -1394,7 +1379,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     // Verify stale heartbeat did NOT delete grp-cloud-pending, revert grp-local null description, revert policy/queue, or revert dec-stale!
     let groups_after: Value = http
         .get(format!(
-            "{}/me/engines/eng-stale/device-groups",
+            "{}/engines/eng-stale/device-groups",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1418,7 +1403,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     assert!(grp_local["description"].is_null());
 
     let engine_after: Value = http
-        .get(format!("{}/me/engines/eng-stale", cloud.base_url))
+        .get(format!("{}/engines/eng-stale", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -1433,7 +1418,7 @@ async fn stale_heartbeat_preserves_pending_cloud_state_and_null_description_clea
     assert_eq!(engine_after["data"]["queue_paused"], true);
 
     let decisions_after: Value = http
-        .get(format!("{}/me/engines/eng-stale/decisions", cloud.base_url))
+        .get(format!("{}/engines/eng-stale/decisions", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -1508,7 +1493,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     // Verify all 25 runs were synced (no 50-record cap or single-page truncation)
     let runs_json: Value = http
-        .get(format!("{}/me/engines/{engine_id}/runs", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}/runs", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -1520,7 +1505,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     // Issue parity commands: create_step, create_flow, update_queue_settings, benchmark_routes, submit_feedback, reprioritize_run
     let create_step: Value = http
-        .post(format!("{}/me/engines/{engine_id}/steps", cloud.base_url))
+        .post(format!("{}/engines/{engine_id}/steps", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .json(&json!({
             "slug": "cloud-tap-login",
@@ -1540,7 +1525,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
         .to_owned();
 
     let create_flow: Value = http
-        .post(format!("{}/me/engines/{engine_id}/flows", cloud.base_url))
+        .post(format!("{}/engines/{engine_id}/flows", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .json(&json!({
             "slug": "cloud-login-flow",
@@ -1565,7 +1550,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let queue_settings: Value = http
         .patch(format!(
-            "{}/me/engines/{engine_id}/queue/settings",
+            "{}/engines/{engine_id}/queue/settings",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1583,7 +1568,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let reprio: Value = http
         .patch(format!(
-            "{}/me/engines/{engine_id}/runs/paginated-run-00/priority",
+            "{}/engines/{engine_id}/runs/paginated-run-00/priority",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1597,10 +1582,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
     assert_eq!(reprio["message"]["code"], "run_reprioritize_queued");
 
     let feedback: Value = http
-        .post(format!(
-            "{}/me/engines/{engine_id}/feedback",
-            cloud.base_url
-        ))
+        .post(format!("{}/engines/{engine_id}/feedback", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .json(&json!({
             "run_id": "paginated-run-00",
@@ -1625,10 +1607,10 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
         }
     );
 
-    // Inspect command results via GET /me/engines/{id}/commands/{cmd_id}
+    // Inspect command results via GET /engines/{id}/commands/{cmd_id}
     let step_cmd: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/commands/{step_cmd_id}",
+            "{}/engines/{engine_id}/commands/{step_cmd_id}",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1643,7 +1625,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let flow_cmd: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/commands/{flow_cmd_id}",
+            "{}/engines/{engine_id}/commands/{flow_cmd_id}",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1666,7 +1648,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
     ));
 
     let flows_list: Value = http
-        .get(format!("{}/me/engines/{engine_id}/flows", cloud.base_url))
+        .get(format!("{}/engines/{engine_id}/flows", cloud.base_url))
         .header("x-uuid", owner_uuid)
         .send()
         .await
@@ -1678,7 +1660,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let flow_detail: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/flows/{created_flow_id}",
+            "{}/engines/{engine_id}/flows/{created_flow_id}",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1692,7 +1674,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let capacity: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/host/capacity",
+            "{}/engines/{engine_id}/host/capacity",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1706,7 +1688,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let run_progress: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/runs/paginated-run-00/progress",
+            "{}/engines/{engine_id}/runs/paginated-run-00/progress",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
@@ -1720,7 +1702,7 @@ async fn full_cloud_parity_routes_and_real_engine_handler_with_pagination() {
 
     let run_events: Value = http
         .get(format!(
-            "{}/me/engines/{engine_id}/runs/paginated-run-00/events",
+            "{}/engines/{engine_id}/runs/paginated-run-00/events",
             cloud.base_url
         ))
         .header("x-uuid", owner_uuid)
