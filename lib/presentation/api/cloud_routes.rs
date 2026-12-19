@@ -9,13 +9,14 @@ use serde_json::Value;
 use crate::core::response::{ApiError, ApiResponse};
 use crate::core::utils::extract_user_uuid;
 use crate::domain::models::{
-    AllocationPolicyUpdateResponse, AnswerDecisionRequest, CloudCommandView,
-    CloudEngineDecisionView, CloudEngineDeviceView, CloudEngineGroupView, CloudEngineRunView,
-    CloudEngineStatsView, CloudEngineView, CloudHeartbeatRequest, CommandResultRequest,
-    CreateDeviceGroupRequest, CreateRunRequest, DecisionAnsweredResponse, DecisionsListQuery,
-    DeleteEngineResponse, DeviceGroupDeleteResponse, DeviceGroupMutationResponse,
-    EngineDisconnectRequest, EnrollEngineRequest, EnrollEngineResponse, HeartbeatResponseData,
-    QueueControlResponse, RunControlResponse, RunCreatedResponse, UpdateDeviceGroupRequest,
+    AllocationPolicyUpdateResponse, AnswerDecisionRequest, CloudCommandAcceptedResponse,
+    CloudCommandView, CloudEngineDecisionView, CloudEngineDeviceView, CloudEngineGroupView,
+    CloudEngineRunView, CloudEngineStatsView, CloudEngineView, CloudHeartbeatRequest,
+    CloudPauseRunRequest, CloudResumeRunRequest, CommandResultRequest, CreateDeviceGroupRequest,
+    CreateRunRequest, DecisionAnsweredResponse, DecisionsListQuery, DeleteEngineResponse,
+    DeviceGroupDeleteResponse, DeviceGroupMutationResponse, EngineDisconnectRequest,
+    EnrollEngineRequest, EnrollEngineResponse, HeartbeatResponseData, QueueControlResponse,
+    RunControlResponse, RunCreatedResponse, UpdateDeviceGroupRequest,
 };
 use crate::domain::services::CloudService;
 use crate::presentation::api::{AppState, base_routes, fallback_not_found};
@@ -36,6 +37,93 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/me/engines/{engine_id}/devices",
             get(list_engine_devices_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/devices/discover",
+            post(discover_devices_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/devices/pair-wifi",
+            post(pair_wifi_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/devices/connect-wifi",
+            post(connect_wifi_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/devices/{device_id}/confirm-identity",
+            post(confirm_device_identity_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/devices/{device_id}/actions",
+            post(device_action_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/emulators",
+            get(list_emulators_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/emulators/{avd}/start",
+            post(start_emulator_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/emulators/{avd}/stop",
+            post(stop_emulator_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/host/capacity",
+            get(host_capacity_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/flows",
+            get(list_flows_handler).post(create_flow_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/flows/{flow_id}",
+            get(get_flow_handler)
+                .patch(update_flow_handler)
+                .delete(delete_flow_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/flows/{flow_id}/execute",
+            post(execute_flow_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/flows/compose/plan",
+            post(compose_plan_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/flows/execute",
+            post(compose_execute_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/steps",
+            get(list_steps_handler).post(create_step_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/steps/{step_id}",
+            axum::routing::delete(delete_step_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/routes/plan",
+            post(plan_route_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/routes/navigate",
+            post(navigate_route_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/routes/benchmark",
+            post(benchmark_routes_handler),
+        )
+        .route("/me/engines/{engine_id}/screens", get(list_screens_handler))
+        .route(
+            "/me/engines/{engine_id}/transitions",
+            get(list_transitions_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/observations",
+            get(list_observations_handler),
         )
         .route(
             "/me/engines/{engine_id}/allocation-policy",
@@ -62,6 +150,26 @@ pub fn router(state: AppState) -> Router {
             get(get_engine_run_handler),
         )
         .route(
+            "/me/engines/{engine_id}/runs/{run_id}/progress",
+            get(get_engine_run_progress_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/runs/{run_id}/steps",
+            get(get_engine_run_steps_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/runs/{run_id}/events",
+            get(get_engine_run_events_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/runs/{run_id}/priority",
+            patch(reprioritize_engine_run_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/runs/{run_id}/sign-in",
+            post(sign_in_engine_run_handler),
+        )
+        .route(
             "/me/engines/{engine_id}/runs/{run_id}/pause",
             post(pause_engine_run_handler),
         )
@@ -86,12 +194,32 @@ pub fn router(state: AppState) -> Router {
             post(resume_engine_queue_handler),
         )
         .route(
+            "/me/engines/{engine_id}/queue/settings",
+            patch(update_queue_settings_handler),
+        )
+        .route(
             "/me/engines/{engine_id}/decisions",
             get(list_engine_decisions_handler),
         )
         .route(
             "/me/engines/{engine_id}/runs/{run_id}/decisions/{decision_id}/answer",
             post(answer_decision_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/input-sets",
+            get(list_input_sets_handler).post(create_input_set_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/input-sets/{input_set_id}",
+            patch(update_input_set_handler).delete(delete_input_set_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/feedback",
+            post(submit_feedback_handler),
+        )
+        .route(
+            "/me/engines/{engine_id}/commands/{command_id}",
+            get(get_engine_command_handler),
         )
         .route(
             "/engines/{engine_id}/heartbeat",
@@ -462,10 +590,11 @@ async fn pause_engine_run_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((engine_id, run_id)): Path<(String, String)>,
+    OptionalCloudJson(req): OptionalCloudJson<CloudPauseRunRequest>,
 ) -> Result<ApiResponse<RunControlResponse>, ApiError> {
     let user_uuid_id = require_user_uuid(&headers)?;
     let data = cloud_service(&state)
-        .control_engine_run(&user_uuid_id, &engine_id, &run_id, "pause_run")
+        .pause_engine_run(&user_uuid_id, &engine_id, &run_id, req.unwrap_or_default())
         .await?;
     Ok(ApiResponse::ok(
         "run_pause_queued",
@@ -478,10 +607,11 @@ async fn resume_engine_run_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((engine_id, run_id)): Path<(String, String)>,
+    OptionalCloudJson(req): OptionalCloudJson<CloudResumeRunRequest>,
 ) -> Result<ApiResponse<RunControlResponse>, ApiError> {
     let user_uuid_id = require_user_uuid(&headers)?;
     let data = cloud_service(&state)
-        .control_engine_run(&user_uuid_id, &engine_id, &run_id, "resume_run")
+        .resume_engine_run(&user_uuid_id, &engine_id, &run_id, req.unwrap_or_default())
         .await?;
     Ok(ApiResponse::ok(
         "run_resume_queued",
@@ -595,9 +725,34 @@ async fn engine_heartbeat_handler(
     OptionalCloudJson(req): OptionalCloudJson<CloudHeartbeatRequest>,
 ) -> Result<ApiResponse<HeartbeatResponseData>, ApiError> {
     let token = require_bearer_token(&headers)?;
+    let heartbeat = req.unwrap_or_default();
+    let mirror_observations: Vec<Value> = heartbeat
+        .catalog
+        .as_ref()
+        .map(|cat| cat.observations.clone())
+        .unwrap_or_default();
     let data = cloud_service(&state)
-        .ingest_heartbeat(&engine_id, &token, req.unwrap_or_default())
+        .ingest_heartbeat(&engine_id, &token, heartbeat)
         .await?;
+
+    if let Some(couch) = state.system.remote().couchdb.clone()
+        && !mirror_observations.is_empty()
+    {
+        let eng_id = engine_id.clone();
+        tokio::spawn(async move {
+            for (idx, obs) in mirror_observations.iter().take(20).enumerate() {
+                let doc_id = obs
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("idx-{idx}"));
+                let _ = couch
+                    .mirror_observation_document(&eng_id, &doc_id, obs)
+                    .await;
+            }
+        });
+    }
+
     Ok(ApiResponse::ok(
         "heartbeat_accepted",
         "Engine heartbeat processed.",
@@ -635,6 +790,702 @@ async fn engine_disconnect_handler(
     Ok(ApiResponse::ok(
         "engine_disconnected",
         "Engine disconnect recorded.",
+        data,
+    ))
+}
+
+fn merge_object_field(mut payload: Value, key: &str, value: String) -> Result<Value, ApiError> {
+    let obj = payload.as_object_mut().ok_or_else(|| {
+        ApiError::unprocessable_entity("validation_error", "Request body must be a JSON object.")
+    })?;
+    obj.insert(key.to_owned(), Value::String(value));
+    Ok(payload)
+}
+
+async fn discover_devices_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "discover_devices",
+            serde_json::json!({}),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "device_discover_queued",
+        "Device discovery command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn pair_wifi_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "pair_wifi", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "pair_wifi_queued",
+        "Wi-Fi pairing command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn connect_wifi_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "connect_wifi", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "connect_wifi_queued",
+        "Wi-Fi connect command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn confirm_device_identity_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, device_id)): Path<(String, String)>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let payload = merge_object_field(payload, "device_id", device_id)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "confirm_device_identity",
+            payload,
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "device_identity_confirm_queued",
+        "Device identity confirmation command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn device_action_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, device_id)): Path<(String, String)>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let payload = merge_object_field(payload, "device_id", device_id)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "execute_device_action", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "device_action_queued",
+        "Device action command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn list_emulators_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Value>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_value(&user_uuid_id, &engine_id, "emulators")
+        .await?;
+    Ok(ApiResponse::ok(
+        "emulators_listed",
+        "Engine emulators retrieved.",
+        data,
+    ))
+}
+
+async fn start_emulator_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, avd)): Path<(String, String)>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "start_emulator",
+            serde_json::json!({ "avd": avd }),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "emulator_start_queued",
+        "Emulator start command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn stop_emulator_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, avd)): Path<(String, String)>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "stop_emulator",
+            serde_json::json!({ "avd": avd }),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "emulator_stop_queued",
+        "Emulator stop command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn host_capacity_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Value>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_value(&user_uuid_id, &engine_id, "host_capacity")
+        .await?;
+    Ok(ApiResponse::ok(
+        "host_capacity_retrieved",
+        "Engine host capacity retrieved.",
+        data,
+    ))
+}
+
+async fn list_flows_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_list(&user_uuid_id, &engine_id, "flows")
+        .await?;
+    Ok(ApiResponse::ok(
+        "flows_listed",
+        "Engine flows retrieved.",
+        data,
+    ))
+}
+
+async fn create_flow_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "create_flow", payload)
+        .await?;
+    Ok(ApiResponse::created(
+        "flow_create_queued",
+        "Flow creation command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn get_flow_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, flow_id)): Path<(String, String)>,
+) -> Result<ApiResponse<Value>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_flow(&user_uuid_id, &engine_id, &flow_id)
+        .await?;
+    Ok(ApiResponse::ok(
+        "flow_retrieved",
+        "Engine flow retrieved.",
+        data,
+    ))
+}
+
+async fn update_flow_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, flow_id)): Path<(String, String)>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let payload = merge_object_field(payload, "flow_id", flow_id)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "update_flow", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "flow_update_queued",
+        "Flow update command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn delete_flow_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, flow_id)): Path<(String, String)>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "delete_flow",
+            serde_json::json!({ "flow_id": flow_id }),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "flow_delete_queued",
+        "Flow deletion command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn execute_flow_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, flow_id)): Path<(String, String)>,
+    OptionalCloudJson(payload): OptionalCloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let payload = merge_object_field(
+        payload.unwrap_or_else(|| serde_json::json!({})),
+        "flow_id",
+        flow_id,
+    )?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "execute_flow", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "flow_execute_queued",
+        "Flow execution command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn compose_plan_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "plan_composed_flows", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "compose_plan_queued",
+        "Composed flow planning command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn compose_execute_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "execute_composed_flows", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "composed_flows_execute_queued",
+        "Composed flow execution command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn list_steps_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_list(&user_uuid_id, &engine_id, "steps")
+        .await?;
+    Ok(ApiResponse::ok(
+        "steps_listed",
+        "Engine shared steps retrieved.",
+        data,
+    ))
+}
+
+async fn create_step_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "create_step", payload)
+        .await?;
+    Ok(ApiResponse::created(
+        "step_create_queued",
+        "Shared step creation command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn delete_step_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, step_id)): Path<(String, String)>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "delete_step",
+            serde_json::json!({ "step_id": step_id }),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "step_delete_queued",
+        "Shared step deletion command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn plan_route_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "plan_route", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "route_plan_queued",
+        "Route planning command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn navigate_route_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "navigate_route", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "route_navigate_queued",
+        "Route navigation command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn benchmark_routes_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    OptionalCloudJson(payload): OptionalCloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "benchmark_routes",
+            payload.unwrap_or_else(|| serde_json::json!({})),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "route_benchmark_queued",
+        "Route benchmark command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn list_screens_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_list(&user_uuid_id, &engine_id, "screens")
+        .await?;
+    Ok(ApiResponse::ok(
+        "screens_listed",
+        "Engine recorded screens retrieved.",
+        data,
+    ))
+}
+
+async fn list_transitions_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_list(&user_uuid_id, &engine_id, "transitions")
+        .await?;
+    Ok(ApiResponse::ok(
+        "transitions_listed",
+        "Engine recorded transitions retrieved.",
+        data,
+    ))
+}
+
+async fn list_observations_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_list(&user_uuid_id, &engine_id, "observations")
+        .await?;
+    Ok(ApiResponse::ok(
+        "observations_listed",
+        "Engine action observations retrieved.",
+        data,
+    ))
+}
+
+async fn get_engine_run_progress_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, run_id)): Path<(String, String)>,
+) -> Result<ApiResponse<Value>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_run_progress(&user_uuid_id, &engine_id, &run_id)
+        .await?;
+    Ok(ApiResponse::ok(
+        "run_progress_retrieved",
+        "Engine run progress retrieved.",
+        data,
+    ))
+}
+
+async fn get_engine_run_steps_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, run_id)): Path<(String, String)>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_run_steps(&user_uuid_id, &engine_id, &run_id)
+        .await?;
+    Ok(ApiResponse::ok(
+        "run_steps_retrieved",
+        "Engine run steps retrieved.",
+        data,
+    ))
+}
+
+async fn get_engine_run_events_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, run_id)): Path<(String, String)>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_run_events(&user_uuid_id, &engine_id, &run_id)
+        .await?;
+    Ok(ApiResponse::ok(
+        "run_events_retrieved",
+        "Engine run events retrieved.",
+        data,
+    ))
+}
+
+async fn reprioritize_engine_run_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, run_id)): Path<(String, String)>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_run_command(
+            &user_uuid_id,
+            &engine_id,
+            &run_id,
+            "reprioritize_run",
+            payload,
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "run_reprioritize_queued",
+        "Run reprioritization command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn sign_in_engine_run_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, run_id)): Path<(String, String)>,
+    OptionalCloudJson(payload): OptionalCloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_run_command(
+            &user_uuid_id,
+            &engine_id,
+            &run_id,
+            "pause_for_sign_in",
+            payload.unwrap_or_else(|| serde_json::json!({})),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "run_sign_in_queued",
+        "Sign-in takeover command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn update_queue_settings_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "update_queue_settings", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "queue_settings_update_queued",
+        "Queue settings update command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn list_input_sets_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+) -> Result<ApiResponse<Vec<Value>>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_catalog_list(&user_uuid_id, &engine_id, "input_sets")
+        .await?;
+    Ok(ApiResponse::ok(
+        "input_sets_listed",
+        "Engine input sets retrieved.",
+        data,
+    ))
+}
+
+async fn create_input_set_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "create_input_set", payload)
+        .await?;
+    Ok(ApiResponse::created(
+        "input_set_create_queued",
+        "Input set creation command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn update_input_set_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, input_set_id)): Path<(String, String)>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let payload = merge_object_field(payload, "input_set_id", input_set_id)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "update_input_set", payload)
+        .await?;
+    Ok(ApiResponse::ok(
+        "input_set_update_queued",
+        "Input set update command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn delete_input_set_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, input_set_id)): Path<(String, String)>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(
+            &user_uuid_id,
+            &engine_id,
+            "delete_input_set",
+            serde_json::json!({ "input_set_id": input_set_id }),
+        )
+        .await?;
+    Ok(ApiResponse::ok(
+        "input_set_delete_queued",
+        "Input set deletion command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn submit_feedback_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(engine_id): Path<String>,
+    CloudJson(payload): CloudJson<Value>,
+) -> Result<ApiResponse<CloudCommandAcceptedResponse>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .enqueue_engine_command(&user_uuid_id, &engine_id, "submit_feedback", payload)
+        .await?;
+    Ok(ApiResponse::created(
+        "feedback_submit_queued",
+        "Feedback submission command queued for engine dispatch.",
+        data,
+    ))
+}
+
+async fn get_engine_command_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((engine_id, command_id)): Path<(String, String)>,
+) -> Result<ApiResponse<CloudCommandView>, ApiError> {
+    let user_uuid_id = require_user_uuid(&headers)?;
+    let data = cloud_service(&state)
+        .get_engine_command(&user_uuid_id, &engine_id, &command_id)
+        .await?;
+    Ok(ApiResponse::ok(
+        "command_retrieved",
+        "Cloud command status retrieved.",
         data,
     ))
 }

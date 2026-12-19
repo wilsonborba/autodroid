@@ -60,6 +60,10 @@ impl SystemService {
         &self.db
     }
 
+    pub fn remote(&self) -> &RemoteClients {
+        &self.remote
+    }
+
     pub fn health(&self) -> HealthData {
         HealthData {
             app_id: self.settings.service.app_id().to_owned(),

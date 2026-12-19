@@ -3,6 +3,7 @@ pub mod dal;
 pub mod domain;
 pub mod presentation;
 
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,6 +82,7 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
 
     let bind_addr = settings.bind_addr();
     let service_name = settings.service.service_name();
+    let settings_for_tasks = settings.clone();
     let system = SystemService::new(settings, db.clone(), remote);
     let state = AppState::new(system, hub);
     let devices_for_tasks = state.devices.clone();
@@ -116,6 +118,16 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
         match CloudClient::new() {
             Ok(client) => {
                 let local_cloud = LocalCloudService::new(db.clone());
+                if let Err(err) = local_cloud
+                    .try_startup_enroll(&client, &settings_for_tasks)
+                    .await
+                {
+                    let safe_err = redactor.clean(&err.to_string());
+                    logs::warning(
+                        "bootstrap",
+                        &format!("Startup cloud enrollment failed: {safe_err}"),
+                    );
+                }
                 let snapshot_provider = Arc::new(EngineSnapshotProvider::new(
                     devices_for_tasks.clone(),
                     queue.clone(),
@@ -152,9 +164,12 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
         &format!("{service_name} listening on http://{local_addr}"),
     );
 
-    let result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(service_name))
-        .await;
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal(service_name))
+    .await;
 
     let _ = shutdown_tx.send(true);
     for handle in task_handles {

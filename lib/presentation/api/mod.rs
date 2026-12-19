@@ -7,10 +7,14 @@ pub mod queue_routes;
 pub mod schemas;
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
 use futures_util::stream::{self, Stream, StreamExt};
@@ -21,6 +25,9 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::core::logs::LogHub;
 use crate::core::response::{ApiError, ApiResponse};
 use crate::core::settings::ServiceKind;
+use crate::dal::local::adb::CommandAdbClient;
+use crate::dal::local::emulator::LocalEmulatorManager;
+use crate::dal::local::ios::ExperimentalIosStub;
 use crate::domain::services::devices::DeviceService;
 use crate::domain::{SystemService, TaskRegistry};
 use crate::presentation::api::schemas::{HealthData, LogsStreamQuery, ReadyData, VersionData};
@@ -41,7 +48,15 @@ pub struct AppState {
 impl AppState {
     pub fn new(system: SystemService, logs: LogHub) -> Self {
         let tasks = TaskRegistry::new(system.settings().service);
-        let devices = DeviceService::new(system.db().clone());
+        let devices = match system.settings().adb_path.as_deref() {
+            Some(adb_path) => DeviceService::with_adapters(
+                system.db().clone(),
+                Arc::new(CommandAdbClient::new(adb_path)),
+                Arc::new(LocalEmulatorManager::from_env()),
+                Arc::new(ExperimentalIosStub::new()),
+            ),
+            None => DeviceService::new(system.db().clone()),
+        };
         let (queue_events, _) = broadcast::channel(DEFAULT_QUEUE_EVENTS_CAPACITY);
         Self {
             system,
@@ -65,12 +80,82 @@ pub fn build_router(state: AppState) -> Router {
     }
 }
 
-pub(crate) fn base_routes() -> Router<AppState> {
+pub(crate) fn base_public_routes() -> Router<AppState> {
     Router::new()
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
         .route("/version", get(version_handler))
-        .route("/logs/stream", get(logs_stream_handler))
+}
+
+pub(crate) fn base_routes() -> Router<AppState> {
+    base_public_routes().route("/logs/stream", get(logs_stream_handler))
+}
+
+pub async fn local_engine_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if state.system.settings().service != ServiceKind::Engine {
+        return Ok(next.run(req).await);
+    }
+
+    let connect_ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    let local_token = state.system.settings().local_token();
+
+    if let Some(ip) = connect_ip
+        && ip.is_loopback()
+    {
+        return Ok(next.run(req).await);
+    }
+
+    if let Some(expected_token) = local_token {
+        let presented = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| {
+                let (scheme, token) = raw.split_once(' ')?;
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    Some(token.trim())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("");
+        if constant_time_str_eq(presented, expected_token) {
+            return Ok(next.run(req).await);
+        }
+        return Err(ApiError::unauthorized(
+            "local_auth_required",
+            "Loopback connection or valid AUTODROID_LOCAL_TOKEN bearer authorization is required.",
+        ));
+    }
+
+    if connect_ip.is_some() {
+        return Err(ApiError::forbidden(
+            "local_access_forbidden",
+            "This endpoint is restricted to loopback access on the local engine host.",
+        ));
+    }
+
+    Ok(next.run(req).await)
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() || a_bytes.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a_bytes.iter().zip(b_bytes.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub async fn health_handler(State(state): State<AppState>) -> ApiResponse<HealthData> {
