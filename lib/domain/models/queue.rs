@@ -445,6 +445,8 @@ pub struct ResumeContextPlan {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubmitRunRequest {
     #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
     pub flow_id: Option<String>,
     #[serde(default)]
     pub input_set_id: Option<String>,

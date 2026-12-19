@@ -195,12 +195,14 @@ async fn confirm_identity_handler(
 
 async fn device_action_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(device_id): Path<String>,
     Json(req): Json<DeviceActionRequest>,
 ) -> Result<ApiResponse<DeviceActionResult>, ApiError> {
+    let user_uuid = extract_user_uuid(&headers);
     let result = state
         .devices
-        .execute_device_action(&device_id, &req)
+        .execute_device_action_with_user(&device_id, &req, user_uuid)
         .await
         .map_err(map_error)?;
     Ok(ApiResponse::ok(

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -7,9 +8,10 @@ use sqlx::{PgPool, Row, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::core::logs;
 use crate::dal::DbPool;
 use crate::dal::local::adb::{
-    AdbClient, AdbError, AdbTransportKind, CommandAdbClient, DeviceIdentityProbe,
+    AdbAction, AdbClient, AdbError, AdbTransportKind, CommandAdbClient, DeviceIdentityProbe,
     DiscoveredAdbDevice, WifiConnectRequest, WifiPairRequest,
 };
 use crate::dal::local::emulator::{
@@ -25,6 +27,8 @@ use crate::domain::models::device::{
     TaskAssociationSummary, UpdateAllocationPolicyRequest, UpdateDeviceGroupRequest,
     UpdateDeviceRequest,
 };
+use crate::domain::models::flow::{ActionOutcomeKind, ScreenObservation, ScreenSnapshot};
+use crate::domain::services::recording::{RecordingService, parse_elements_from_xml};
 
 const DEFAULT_POLICY_NAME: &str = "default";
 const GENERIC_ANDROID_IDS: [&str; 2] = ["9774d56d682e549c", "0000000000000000"];
@@ -360,6 +364,16 @@ impl DeviceService {
         device_id: &str,
         req: &DeviceActionRequest,
     ) -> Result<DeviceActionResult, DeviceServiceError> {
+        self.execute_device_action_with_user(device_id, req, None)
+            .await
+    }
+
+    pub async fn execute_device_action_with_user(
+        &self,
+        device_id: &str,
+        req: &DeviceActionRequest,
+        user_uuid_id: Option<&str>,
+    ) -> Result<DeviceActionResult, DeviceServiceError> {
         let device = self.get_device(device_id).await?;
         if device.identity_status == IdentityStatus::WaitingIdentityConfirmation {
             return Err(DeviceServiceError::Conflict(format!(
@@ -375,14 +389,135 @@ impl DeviceService {
         let endpoint = transport.endpoint.clone();
         let transport_type = transport.transport_type.clone();
 
+        let started = Instant::now();
         let output = self.adb.execute_action(&endpoint, &req.action).await?;
+        let duration_ms = started.elapsed().as_millis() as i64;
+
+        let observation_id = self
+            .record_on_demand_observation(&device, req, &output, duration_ms, user_uuid_id)
+            .await;
 
         Ok(DeviceActionResult {
             device_id: device.id,
             endpoint,
             transport_type,
             output,
+            observation_id,
         })
+    }
+
+    async fn record_on_demand_observation(
+        &self,
+        device: &Device,
+        req: &DeviceActionRequest,
+        output: &crate::dal::local::adb::AdbActionOutput,
+        duration_ms: i64,
+        user_uuid_id: Option<&str>,
+    ) -> Option<String> {
+        let action_package = match &req.action {
+            AdbAction::LaunchApp { package_name, .. } | AdbAction::StopApp { package_name } => {
+                Some(package_name.as_str())
+            }
+            _ => None,
+        };
+        let package_name = req
+            .package_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(action_package.map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| {
+                req.to_screen
+                    .as_ref()
+                    .map(|s| s.package_name.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                req.from_screen
+                    .as_ref()
+                    .map(|s| s.package_name.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("android.system")
+            .to_owned();
+
+        let to_screen = if let Some(snap) = req.to_screen.clone() {
+            Some(snap)
+        } else {
+            output.hierarchy_xml.as_ref().map(|xml| ScreenSnapshot {
+                package_name: package_name.clone(),
+                activity_name: None,
+                title: None,
+                hierarchy_xml: Some(xml.clone()),
+                elements: parse_elements_from_xml(xml),
+                app_version: None,
+                android_version: device.android_version.clone(),
+                device_id: Some(device.id.clone()),
+                metadata: json!({ "source": "on_demand_action" }),
+            })
+        };
+
+        let has_to_screen = to_screen.is_some() || req.to_screen_id.is_some();
+        let outcome_kind = if !output.success {
+            ActionOutcomeKind::Unknown
+        } else if has_to_screen {
+            ActionOutcomeKind::ConfirmedArrival
+        } else {
+            ActionOutcomeKind::CommandSent
+        };
+
+        let selector = req
+            .selector
+            .clone()
+            .unwrap_or_else(|| serde_json::to_value(&req.action).unwrap_or_else(|_| json!({})));
+        let action_payload = serde_json::to_value(&req.action).unwrap_or_else(|_| json!({}));
+
+        let obs = ScreenObservation {
+            id: None,
+            user_uuid_id: user_uuid_id
+                .map(ToOwned::to_owned)
+                .or_else(|| device.user_uuid_id.clone()),
+            run_id: None,
+            device_id: Some(device.id.clone()),
+            package_name,
+            app_version: None,
+            android_version: device.android_version.clone(),
+            from_screen: req.from_screen.clone(),
+            from_screen_id: req.from_screen_id.clone(),
+            to_screen,
+            to_screen_id: req.to_screen_id.clone(),
+            expected_screen_id: None,
+            transition_id: None,
+            action_type: req.action.action_name().to_owned(),
+            selector,
+            action_payload,
+            outcome_kind,
+            duration_ms,
+            recovery_ms: 0,
+            repeatable: true,
+            is_dangerous: false,
+            is_relaunch: matches!(req.action, AdbAction::LaunchApp { .. }),
+            context: json!({
+                "source": "on_demand_action",
+                "success": output.success,
+            }),
+            observed_at: Some(Utc::now()),
+        };
+
+        let recording = RecordingService::new(self.db.clone());
+        match recording.record_observation(&obs).await {
+            Ok(recorded) => Some(recorded.observation.id),
+            Err(err) => {
+                logs::warning(
+                    "devices.recording",
+                    &format!(
+                        "Failed to record on-demand action observation for device '{}': {err}",
+                        device.id
+                    ),
+                );
+                None
+            }
+        }
     }
 
     pub async fn device_associations(
@@ -731,7 +866,13 @@ impl DeviceService {
             }
         }
 
-        let id = format!("grp_{}", Uuid::new_v4().simple());
+        let id = req
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("grp_{}", Uuid::new_v4().simple()));
         let is_active = req.is_active.unwrap_or(true);
         let now = Utc::now();
 
