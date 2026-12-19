@@ -8,7 +8,7 @@ use sqlx::{PgPool, Row, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::core::logs;
+use crate::core::logs::{self, Redactor};
 use crate::dal::DbPool;
 use crate::dal::local::adb::{
     AdbAction, AdbClient, AdbError, AdbTransportKind, CommandAdbClient, DeviceIdentityProbe,
@@ -28,7 +28,7 @@ use crate::domain::models::device::{
     UpdateDeviceRequest,
 };
 use crate::domain::models::flow::{ActionOutcomeKind, ScreenObservation, ScreenSnapshot};
-use crate::domain::services::recording::{RecordingService, parse_elements_from_xml};
+use crate::domain::services::recording::{RecordingService, match_screen, parse_elements_from_xml};
 
 const DEFAULT_POLICY_NAME: &str = "default";
 const GENERIC_ANDROID_IDS: [&str; 2] = ["9774d56d682e549c", "0000000000000000"];
@@ -82,6 +82,7 @@ pub struct DeviceService {
     adb: Arc<dyn AdbClient>,
     emulator: Arc<dyn EmulatorManager>,
     ios: Arc<dyn IosDeviceAdapter>,
+    redactor: Redactor,
 }
 
 impl DeviceService {
@@ -91,6 +92,7 @@ impl DeviceService {
             adb: Arc::new(CommandAdbClient::from_env()),
             emulator: Arc::new(LocalEmulatorManager::from_env()),
             ios: Arc::new(ExperimentalIosStub::new()),
+            redactor: Redactor::default(),
         }
     }
 
@@ -105,11 +107,25 @@ impl DeviceService {
             adb,
             emulator,
             ios,
+            redactor: Redactor::default(),
         }
+    }
+
+    pub fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = redactor;
+        self
     }
 
     pub fn db(&self) -> &DbPool {
         &self.db
+    }
+
+    pub fn adb(&self) -> &Arc<dyn AdbClient> {
+        &self.adb
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
     }
 
     pub async fn list_devices(&self) -> Result<Vec<Device>, DeviceServiceError> {
@@ -445,6 +461,16 @@ impl DeviceService {
         ),
         DeviceServiceError,
     > {
+        let (device, endpoint, transport_type) =
+            self.resolve_authorized_endpoint(device_id).await?;
+        let output = self.adb.execute_action(&endpoint, action).await?;
+        Ok((device, endpoint, transport_type, output))
+    }
+
+    pub async fn resolve_authorized_endpoint(
+        &self,
+        device_id: &str,
+    ) -> Result<(Device, String, String), DeviceServiceError> {
         let device = self.get_device(device_id).await?;
         if device.identity_status == IdentityStatus::WaitingIdentityConfirmation {
             return Err(DeviceServiceError::Conflict(format!(
@@ -459,8 +485,87 @@ impl DeviceService {
         })?;
         let endpoint = transport.endpoint.clone();
         let transport_type = transport.transport_type.clone();
-        let output = self.adb.execute_action(&endpoint, action).await?;
-        Ok((device, endpoint, transport_type, output))
+        Ok((device, endpoint, transport_type))
+    }
+
+    pub async fn get_foreground_app(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<(String, Option<String>)>, DeviceServiceError> {
+        let (_device, endpoint, _) = self.resolve_authorized_endpoint(device_id).await?;
+        Ok(self.adb.get_foreground_app(&endpoint).await?)
+    }
+
+    pub async fn capture_screen_snapshot(
+        &self,
+        device_id: &str,
+        fallback_package: Option<&str>,
+    ) -> Result<Option<ScreenSnapshot>, DeviceServiceError> {
+        let (device, endpoint, _) = self.resolve_authorized_endpoint(device_id).await?;
+        let (fg, snap) = self
+            .capture_endpoint_snapshot(&endpoint, &device, fallback_package)
+            .await;
+        if let Some(s) = snap {
+            return Ok(Some(s));
+        }
+        if let Some((pkg, act)) = fg {
+            return Ok(Some(ScreenSnapshot {
+                package_name: pkg,
+                activity_name: act,
+                title: None,
+                hierarchy_xml: None,
+                elements: Vec::new(),
+                app_version: None,
+                android_version: device.android_version.clone(),
+                device_id: Some(device.id.clone()),
+                metadata: json!({ "source": "foreground_only" }),
+            }));
+        }
+        Ok(None)
+    }
+
+    async fn capture_endpoint_snapshot(
+        &self,
+        endpoint: &str,
+        device: &Device,
+        fallback_package: Option<&str>,
+    ) -> (Option<(String, Option<String>)>, Option<ScreenSnapshot>) {
+        let fg = self.adb.get_foreground_app(endpoint).await.ok().flatten();
+        let xml = match self
+            .adb
+            .execute_action(endpoint, &AdbAction::DumpHierarchy)
+            .await
+        {
+            Ok(out) if out.success => out.hierarchy_xml,
+            _ => None,
+        };
+
+        let pkg = fg
+            .as_ref()
+            .map(|(p, _)| p.as_str())
+            .or(fallback_package)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let snap = match (xml, pkg) {
+            (Some(xml_str), Some(package_name)) => {
+                let elements = parse_elements_from_xml(&xml_str);
+                Some(ScreenSnapshot {
+                    package_name,
+                    activity_name: fg.as_ref().and_then(|(_, a)| a.clone()),
+                    title: None,
+                    hierarchy_xml: Some(xml_str),
+                    elements,
+                    app_version: None,
+                    android_version: device.android_version.clone(),
+                    device_id: Some(device.id.clone()),
+                    metadata: json!({ "source": "auto_adb_capture" }),
+                })
+            }
+            _ => None,
+        };
+        (fg, snap)
     }
 
     pub async fn execute_device_action(
@@ -478,13 +583,43 @@ impl DeviceService {
         req: &DeviceActionRequest,
         user_uuid_id: Option<&str>,
     ) -> Result<DeviceActionResult, DeviceServiceError> {
+        let (device, endpoint, transport_type) =
+            self.resolve_authorized_endpoint(device_id).await?;
+
+        let interactive = is_interactive_action(&req.action);
+        let fallback_pkg = action_package_hint(req);
+
+        let (fg_before, captured_before) =
+            if interactive && req.from_screen.is_none() && req.from_screen_id.is_none() {
+                self.capture_endpoint_snapshot(&endpoint, &device, fallback_pkg)
+                    .await
+            } else {
+                (None, None)
+            };
+
         let started = Instant::now();
-        let (device, endpoint, transport_type, output) =
-            self.execute_raw_adb_action(device_id, &req.action).await?;
+        let output = self.adb.execute_action(&endpoint, &req.action).await?;
         let duration_ms = started.elapsed().as_millis() as i64;
 
+        let (fg_after, captured_after) = if interactive && req.to_screen.is_none() {
+            self.capture_endpoint_snapshot(&endpoint, &device, fallback_pkg)
+                .await
+        } else {
+            (None, None)
+        };
+
         let observation_id = self
-            .record_on_demand_observation(&device, req, &output, duration_ms, user_uuid_id)
+            .record_on_demand_observation(
+                &device,
+                req,
+                &output,
+                duration_ms,
+                user_uuid_id,
+                fg_before,
+                captured_before,
+                fg_after,
+                captured_after,
+            )
             .await;
 
         Ok(DeviceActionResult {
@@ -496,6 +631,7 @@ impl DeviceService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn record_on_demand_observation(
         &self,
         device: &Device,
@@ -503,19 +639,15 @@ impl DeviceService {
         output: &crate::dal::local::adb::AdbActionOutput,
         duration_ms: i64,
         user_uuid_id: Option<&str>,
+        fg_before: Option<(String, Option<String>)>,
+        captured_before: Option<ScreenSnapshot>,
+        fg_after: Option<(String, Option<String>)>,
+        captured_after: Option<ScreenSnapshot>,
     ) -> Option<String> {
-        let action_package = match &req.action {
-            AdbAction::LaunchApp { package_name, .. } | AdbAction::StopApp { package_name } => {
-                Some(package_name.as_str())
-            }
-            _ => None,
-        };
-        let package_name = req
-            .package_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(action_package.map(str::trim).filter(|s| !s.is_empty()))
+        let action_package = action_package_hint(req);
+        let package_name = action_package
+            .or_else(|| fg_after.as_ref().map(|(p, _)| p.as_str()))
+            .or_else(|| fg_before.as_ref().map(|(p, _)| p.as_str()))
             .or_else(|| {
                 req.to_screen
                     .as_ref()
@@ -531,12 +663,16 @@ impl DeviceService {
             .unwrap_or("android.system")
             .to_owned();
 
+        let from_screen = req.from_screen.clone().or(captured_before);
+
         let to_screen = if let Some(snap) = req.to_screen.clone() {
+            Some(snap)
+        } else if let Some(snap) = captured_after {
             Some(snap)
         } else {
             output.hierarchy_xml.as_ref().map(|xml| ScreenSnapshot {
                 package_name: package_name.clone(),
-                activity_name: None,
+                activity_name: fg_after.as_ref().and_then(|(_, a)| a.clone()),
                 title: None,
                 hierarchy_xml: Some(xml.clone()),
                 elements: parse_elements_from_xml(xml),
@@ -547,13 +683,27 @@ impl DeviceService {
             })
         };
 
-        let has_to_screen = to_screen.is_some() || req.to_screen_id.is_some();
-        let outcome_kind = if !output.success {
-            ActionOutcomeKind::Unknown
-        } else if has_to_screen {
-            ActionOutcomeKind::ConfirmedArrival
+        let recording = RecordingService::with_redactor(self.db.clone(), self.redactor.clone());
+
+        let (outcome_kind, expected_screen_id) = if !output.success {
+            (ActionOutcomeKind::Unknown, req.to_screen_id.clone())
+        } else if let Some(exp_id) = req.to_screen_id.as_deref() {
+            if let Some(ref obs_snap) = to_screen {
+                match recording.get_screen(exp_id).await {
+                    Ok(Some(exp_screen)) => {
+                        if match_screen(obs_snap, std::slice::from_ref(&exp_screen)).is_some() {
+                            (ActionOutcomeKind::ConfirmedArrival, Some(exp_id.to_owned()))
+                        } else {
+                            (ActionOutcomeKind::WrongScreen, Some(exp_id.to_owned()))
+                        }
+                    }
+                    _ => (ActionOutcomeKind::CommandSent, Some(exp_id.to_owned())),
+                }
+            } else {
+                (ActionOutcomeKind::CommandSent, Some(exp_id.to_owned()))
+            }
         } else {
-            ActionOutcomeKind::CommandSent
+            (ActionOutcomeKind::CommandSent, None)
         };
 
         let selector = req
@@ -572,11 +722,17 @@ impl DeviceService {
             package_name,
             app_version: None,
             android_version: device.android_version.clone(),
-            from_screen: req.from_screen.clone(),
+            from_screen,
             from_screen_id: req.from_screen_id.clone(),
             to_screen,
-            to_screen_id: req.to_screen_id.clone(),
-            expected_screen_id: None,
+            to_screen_id: if req.to_screen_id.is_some()
+                && outcome_kind == ActionOutcomeKind::WrongScreen
+            {
+                None
+            } else {
+                req.to_screen_id.clone()
+            },
+            expected_screen_id,
             transition_id: None,
             action_type: req.action.action_name().to_owned(),
             selector,
@@ -594,7 +750,6 @@ impl DeviceService {
             observed_at: Some(Utc::now()),
         };
 
-        let recording = RecordingService::new(self.db.clone());
         match recording.record_observation(&obs).await {
             Ok(recorded) => Some(recorded.observation.id),
             Err(err) => {
@@ -1390,6 +1545,46 @@ fn find_candidate_by_model(
                     .any(|t| t.transport_type != current_transport)
         })
         .map(|d| d.id.clone())
+}
+
+fn is_interactive_action(action: &AdbAction) -> bool {
+    matches!(
+        action,
+        AdbAction::Tap { .. }
+            | AdbAction::LongPress { .. }
+            | AdbAction::DoubleTap { .. }
+            | AdbAction::Swipe { .. }
+            | AdbAction::Drag { .. }
+            | AdbAction::TypeText { .. }
+            | AdbAction::Keyevent { .. }
+            | AdbAction::Back
+            | AdbAction::Home
+            | AdbAction::Recents
+            | AdbAction::LaunchApp { .. }
+            | AdbAction::StopApp { .. }
+    )
+}
+
+fn action_package_hint(req: &DeviceActionRequest) -> Option<&str> {
+    let explicit = req
+        .package_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if explicit.is_some() {
+        return explicit;
+    }
+    match &req.action {
+        AdbAction::LaunchApp { package_name, .. } | AdbAction::StopApp { package_name } => {
+            let trimmed = package_name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        _ => None,
+    }
 }
 
 fn select_authorized_transport(device: &Device) -> Option<&DeviceTransport> {

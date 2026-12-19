@@ -1,6 +1,7 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -14,6 +15,15 @@ use tower::ServiceExt;
 
 use autodroid::core::logs::LogHub;
 use autodroid::core::settings::{ServiceKind, Settings};
+use autodroid::dal::local::adb::{
+    AdbAction, AdbActionOutput, AdbAuthState, AdbClient, AdbConnectResult, AdbError, AdbPairResult,
+    AdbTransportKind, DeviceIdentityProbe, DiscoveredAdbDevice, ForegroundAppComponent,
+    WifiConnectRequest, WifiPairRequest, parse_foreground_app, resolve_adb_path_with,
+};
+use autodroid::dal::local::emulator::{
+    AvdInfo, EmulatorError, EmulatorManager, EmulatorStartResult, EmulatorStopResult, HostCapacity,
+};
+use autodroid::dal::local::ios::ExperimentalIosStub;
 use autodroid::dal::{DbPool, RemoteClients};
 use autodroid::domain::SystemService;
 use autodroid::domain::models::{
@@ -22,9 +32,10 @@ use autodroid::domain::models::{
     RecordedTransition, RoutePlanRequest, ScreenElement, ScreenObservation, ScreenSnapshot,
     WaitScreenOutcome,
 };
+use autodroid::domain::services::devices::DeviceService;
 use autodroid::domain::services::{
-    BoxFuture, DeviceDriver, DriverActionAck, DriverError, FewestStepsPlanner, FlowError,
-    FlowService, RecordingService, RoutePlanner, WeightedDijkstraPlanner,
+    AdbDeviceDriver, BoxFuture, DeviceDriver, DriverActionAck, DriverError, FewestStepsPlanner,
+    FlowError, FlowService, RecordingService, RoutePlanner, WeightedDijkstraPlanner,
     compute_screen_fingerprint, match_screen, run_planner_benchmark, wait_for_expected_screen,
 };
 use autodroid::presentation::api::{AppState, build_router};
@@ -787,6 +798,7 @@ fn deterministic_benchmark_weighted_dijkstra_beats_fewest_steps() {
         ],
         observations: vec![],
         trials: 300,
+        device_profile: Some("redmi".to_owned()),
     }];
 
     let bench = run_planner_benchmark(&tasks, 2026).expect("benchmark");
@@ -861,9 +873,26 @@ impl DeviceDriver for SpyDeviceDriver {
     }
 }
 
+async fn insert_test_device(db: &DbPool, device_id: &str) {
+    let sqlite = db.as_sqlite().expect("sqlite");
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO devices (id, serial, display_name, state, is_active, created_at, updated_at) VALUES (?, ?, ?, 'authorized', 1, ?, ?)",
+    )
+    .bind(device_id)
+    .bind(format!("serial-{device_id}"))
+    .bind(device_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(sqlite)
+    .await
+    .expect("insert test device");
+}
+
 #[tokio::test]
 async fn input_validation_branch_and_false_value_plus_cross_app_composition() {
     let (_tmp, db, _settings) = setup_test_db().await;
+    insert_test_device(&db, "dev-1").await;
     let flows = FlowService::new(db.clone());
 
     let files_flow = flows
@@ -1246,11 +1275,232 @@ async fn bounded_wait_returns_immediately_when_expected_screen_appears() {
     db.close().await;
 }
 
+#[derive(Clone, Default)]
+struct TestAdbClient {
+    xml_queue: Arc<Mutex<Vec<String>>>,
+    fg_queue: Arc<Mutex<Vec<ForegroundAppComponent>>>,
+    executed: Arc<Mutex<Vec<(String, AdbAction)>>>,
+    default_xml: Arc<Mutex<String>>,
+    default_fg: Arc<Mutex<Option<ForegroundAppComponent>>>,
+}
+
+impl TestAdbClient {
+    fn new(default_pkg: &str, default_act: &str, default_xml: &str) -> Self {
+        Self {
+            xml_queue: Arc::new(Mutex::new(Vec::new())),
+            fg_queue: Arc::new(Mutex::new(Vec::new())),
+            executed: Arc::new(Mutex::new(Vec::new())),
+            default_xml: Arc::new(Mutex::new(default_xml.to_owned())),
+            default_fg: Arc::new(Mutex::new(Some((
+                default_pkg.to_owned(),
+                Some(default_act.to_owned()),
+            )))),
+        }
+    }
+
+    fn push_xml(&self, xml: &str) {
+        self.xml_queue.lock().expect("lock").push(xml.to_owned());
+    }
+
+    fn push_fg(&self, pkg: &str, act: Option<&str>) {
+        self.fg_queue
+            .lock()
+            .expect("lock")
+            .push((pkg.to_owned(), act.map(ToOwned::to_owned)));
+    }
+}
+
+impl AdbClient for TestAdbClient {
+    fn list_devices(&self) -> BoxFuture<'_, Result<Vec<DiscoveredAdbDevice>, AdbError>> {
+        Box::pin(async {
+            Ok(vec![DiscoveredAdbDevice {
+                endpoint: "192.168.1.50:5555".to_owned(),
+                transport_type: AdbTransportKind::Wifi,
+                auth_state: AdbAuthState::Authorized,
+                model: Some("Redmi Note".to_owned()),
+                product: Some("redmi".to_owned()),
+                device_name: Some("redmi".to_owned()),
+                transport_id: Some("1".to_owned()),
+            }])
+        })
+    }
+
+    fn probe_identity<'a>(
+        &'a self,
+        _endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<DeviceIdentityProbe, AdbError>> {
+        Box::pin(async {
+            Ok(DeviceIdentityProbe {
+                hardware_serial: Some("HW-REDMI-77".to_owned()),
+                android_id: Some("aid-redmi-77".to_owned()),
+                manufacturer: Some("Xiaomi".to_owned()),
+                model: Some("Redmi Note".to_owned()),
+                android_version: Some("14".to_owned()),
+                sdk_int: Some(34),
+                is_emulator: false,
+                avd_name: None,
+            })
+        })
+    }
+
+    fn pair_wifi<'a>(
+        &'a self,
+        req: &'a WifiPairRequest,
+    ) -> BoxFuture<'a, Result<AdbPairResult, AdbError>> {
+        let ep = format!("{}:{}", req.host, req.pairing_port);
+        Box::pin(async move {
+            Ok(AdbPairResult {
+                success: true,
+                endpoint: ep,
+                connected_endpoint: None,
+                message: "ok".to_owned(),
+            })
+        })
+    }
+
+    fn connect_wifi<'a>(
+        &'a self,
+        req: &'a WifiConnectRequest,
+    ) -> BoxFuture<'a, Result<AdbConnectResult, AdbError>> {
+        let ep = format!("{}:{}", req.host, req.port);
+        Box::pin(async move {
+            Ok(AdbConnectResult {
+                success: true,
+                endpoint: ep,
+                message: "ok".to_owned(),
+            })
+        })
+    }
+
+    fn execute_action<'a>(
+        &'a self,
+        endpoint: &'a str,
+        action: &'a AdbAction,
+    ) -> BoxFuture<'a, Result<AdbActionOutput, AdbError>> {
+        self.executed
+            .lock()
+            .expect("lock")
+            .push((endpoint.to_owned(), action.clone()));
+        let action_cloned = action.clone();
+        Box::pin(async move {
+            if let AdbAction::LaunchApp {
+                package_name,
+                activity,
+            } = &action_cloned
+            {
+                *self.default_fg.lock().expect("lock") =
+                    Some((package_name.clone(), activity.clone()));
+            }
+            if matches!(action_cloned, AdbAction::DumpHierarchy) {
+                let mut q = self.xml_queue.lock().expect("lock");
+                let xml = if !q.is_empty() {
+                    q.remove(0)
+                } else {
+                    self.default_xml.lock().expect("lock").clone()
+                };
+                return Ok(AdbActionOutput {
+                    action: "dump_hierarchy".to_owned(),
+                    success: true,
+                    byte_length: Some(xml.len()),
+                    hierarchy_xml: Some(xml),
+                    ..Default::default()
+                });
+            }
+            Ok(AdbActionOutput {
+                action: action_cloned.action_name().to_owned(),
+                success: true,
+                stdout: Some("ok".to_owned()),
+                ..Default::default()
+            })
+        })
+    }
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        _endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>> {
+        Box::pin(async move {
+            let mut q = self.fg_queue.lock().expect("lock");
+            if !q.is_empty() {
+                return Ok(Some(q.remove(0)));
+            }
+            Ok(self.default_fg.lock().expect("lock").clone())
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct NoopEmulatorManager;
+
+impl EmulatorManager for NoopEmulatorManager {
+    fn list_avds(&self) -> BoxFuture<'_, Result<Vec<AvdInfo>, EmulatorError>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn host_capacity(&self) -> BoxFuture<'_, Result<HostCapacity, EmulatorError>> {
+        Box::pin(async {
+            Ok(HostCapacity {
+                cpu_percent: 5.0,
+                cpu_cores: 4,
+                total_memory_mb: 16384,
+                available_memory_mb: 8192,
+                used_memory_mb: 8192,
+                running_emulators: 0,
+                source: "noop".to_owned(),
+            })
+        })
+    }
+    fn start_avd<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<EmulatorStartResult, EmulatorError>> {
+        let avd = name.to_owned();
+        Box::pin(async move { Err(EmulatorError::NotFound { name: avd }) })
+    }
+    fn stop_avd<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<EmulatorStopResult, EmulatorError>> {
+        let avd = name.to_owned();
+        Box::pin(async move { Err(EmulatorError::NotFound { name: avd }) })
+    }
+}
+
+const SEARCH_RESULTS_XML: &str = r#"<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout">
+    <node resource-id="com.example.shop:id/search_box" class="android.widget.EditText" text="Rust" clickable="true"/>
+    <node resource-id="com.example.shop:id/search_btn" class="android.widget.Button" text="Search" content-desc="Submit search" clickable="true"/>
+    <node resource-id="com.example.shop:id/results_list" class="androidx.recyclerview.widget.RecyclerView" scrollable="true">
+      <node resource-id="com.example.shop:id/result_item_0" class="android.widget.TextView" text="Rust" clickable="true"/>
+    </node>
+  </node>
+</hierarchy>"#;
+
+const HOME_XML: &str = r#"<hierarchy rotation="0">
+  <node class="android.widget.FrameLayout">
+    <node resource-id="com.example.shop:id/nav_home" class="android.widget.Button" text="Home" clickable="true"/>
+    <node resource-id="com.example.shop:id/nav_cart" class="android.widget.Button" text="Cart" clickable="true"/>
+  </node>
+</hierarchy>"#;
+
 #[tokio::test]
 async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
     let (_tmp, db, settings) = setup_test_db().await;
+    let fake_adb = Arc::new(TestAdbClient::new(
+        "com.example.shop",
+        "SearchResultsActivity",
+        SEARCH_RESULTS_XML,
+    ));
+    let devices = DeviceService::with_adapters(
+        db.clone(),
+        fake_adb.clone(),
+        Arc::new(NoopEmulatorManager),
+        Arc::new(ExperimentalIosStub::new()),
+    );
+    let discovered = devices.discover_devices(None).await.expect("discover");
+    let dev_id = discovered.devices[0].id.clone();
+
     let system = SystemService::new(settings, db.clone(), RemoteClients::default());
-    let app = build_router(AppState::new(system, LogHub::new()));
+    let app = build_router(AppState::new(system, LogHub::new()).with_devices(devices));
 
     // 1. Create shared step
     let res = app
@@ -1293,9 +1543,17 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
                         "package_name": "com.example.shop",
                         "app_version": "1.0.0",
                         "android_version": "14",
-                        "device_id": "dev-1",
-                        "from_screen": home,
-                        "to_screen": search,
+                        "device_id": dev_id,
+                        "from_screen": {
+                            "package_name": "com.example.shop",
+                            "activity_name": "HomeActivity",
+                            "hierarchy_xml": HOME_XML
+                        },
+                        "to_screen": {
+                            "package_name": "com.example.shop",
+                            "activity_name": "SearchResultsActivity",
+                            "hierarchy_xml": SEARCH_RESULTS_XML
+                        },
                         "action_type": "tap",
                         "selector": { "id": "search_btn" },
                         "outcome_kind": "confirmed_arrival",
@@ -1370,6 +1628,7 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
     let list_body = read_json(res).await;
     assert_eq!(list_body["data"].as_array().expect("arr").len(), 1);
 
+    let _ = (home, search);
     // 4. Reject missing input over HTTP with 422 Option 2 envelope
     let res = app
         .clone()
@@ -1379,7 +1638,7 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
                 .uri(format!("/flows/{flow_id}/execute"))
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({ "device_id": "dev-1", "inputs": {} }).to_string(),
+                    json!({ "device_id": dev_id, "inputs": {} }).to_string(),
                 ))
                 .expect("req"),
         )
@@ -1389,7 +1648,7 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
     let err_body = read_json(res).await;
     assert_eq!(err_body["message"]["code"], "missing_required_inputs");
 
-    // 5. Execute flow in single HTTP request with valid inputs
+    // 5. Execute flow in single HTTP request with valid inputs via real AdbDeviceDriver
     let res = app
         .clone()
         .oneshot(
@@ -1399,11 +1658,8 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "device_id": "dev-1",
-                        "inputs": { "query": "Rust" },
-                        "step_simulations": [{
-                            "observed_screen": search_results_snapshot("Rust", vec!["Rust"])
-                        }]
+                        "device_id": dev_id,
+                        "inputs": { "query": "Rust" }
                     })
                     .to_string(),
                 ))
@@ -1492,13 +1748,10 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "device_id": "dev-1",
+                        "device_id": dev_id,
                         "app_package": "com.example.shop",
                         "current_screen_id": from_id,
-                        "destination_screen_id": to_id,
-                        "step_simulations": [{
-                            "observed_screen": search_results_snapshot("Rust", vec![])
-                        }]
+                        "destination_screen_id": to_id
                     })
                     .to_string(),
                 ))
@@ -1527,13 +1780,15 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
     let bench_body = read_json(res).await;
     assert_eq!(bench_body["data"]["weighted_wins_on_median_ms"], true);
     assert_eq!(bench_body["data"]["weighted_wins_on_p95_ms"], true);
+    assert!(bench_body["data"]["by_device_profile"]["redmi"].is_object());
+    assert!(bench_body["data"]["by_device_profile"]["emulator"].is_object());
 
     let res = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/devices/dev-1/recorded-actions")
+                .uri(format!("/devices/{dev_id}/recorded-actions"))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
@@ -1597,7 +1852,7 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "device_id": "dev-1",
+                        "device_id": dev_id,
                         "flows": [{
                             "flow_id": cflow_id,
                             "inputs": { "body": "hello" }
@@ -1620,7 +1875,7 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({
-                        "device_id": "dev-1",
+                        "device_id": dev_id,
                         "flows": [{
                             "flow_id": cflow_id,
                             "inputs": { "body": "hello" }
@@ -1634,6 +1889,1018 @@ async fn http_api_crud_preserve_shared_steps_and_history_plus_routes() {
         .expect("res");
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(read_json(res).await["data"]["status"], "completed");
+
+    db.close().await;
+}
+
+#[test]
+fn adb_foreground_app_parser_and_path_resolution() {
+    let window_dump = r#"
+      mCurrentFocus=Window{9a8b7c u0 StatusBar}
+      mCurrentFocus=Window{123456 u0 com.example.shop/.SearchResultsActivity}
+      mFocusedApp=AppWindowToken{abcdef token=Token{111} ActivityRecord{222 u0 com.example.shop/.HomeActivity t1}}
+    "#;
+    assert_eq!(
+        parse_foreground_app(window_dump),
+        Some((
+            "com.example.shop".to_owned(),
+            Some(".SearchResultsActivity".to_owned())
+        ))
+    );
+
+    let activity_dump = r#"
+      topResumedActivity=ActivityRecord{777 u0 com.example.mail/com.example.mail.ComposeActivity t9}
+    "#;
+    assert_eq!(
+        parse_foreground_app(activity_dump),
+        Some((
+            "com.example.mail".to_owned(),
+            Some("com.example.mail.ComposeActivity".to_owned())
+        ))
+    );
+
+    let mut env_explicit = HashMap::new();
+    env_explicit.insert("AUTODROID_ADB_PATH".to_owned(), "/custom/adb".to_owned());
+    env_explicit.insert("ANDROID_HOME".to_owned(), "/sdk/home".to_owned());
+    assert_eq!(
+        resolve_adb_path_with(|k| env_explicit.get(k).cloned(), |_| true),
+        Path::new("/custom/adb")
+    );
+
+    let mut env_home = HashMap::new();
+    env_home.insert("ANDROID_HOME".to_owned(), "/sdk/home".to_owned());
+    env_home.insert("ANDROID_SDK_ROOT".to_owned(), "/sdk/root".to_owned());
+    assert_eq!(
+        resolve_adb_path_with(
+            |k| env_home.get(k).cloned(),
+            |p| p == Path::new("/sdk/home/platform-tools/adb")
+        ),
+        Path::new("/sdk/home/platform-tools/adb")
+    );
+
+    let mut env_root = HashMap::new();
+    env_root.insert("ANDROID_SDK_ROOT".to_owned(), "/sdk/root".to_owned());
+    assert_eq!(
+        resolve_adb_path_with(
+            |k| env_root.get(k).cloned(),
+            |p| p == Path::new("/sdk/root/platform-tools/adb")
+        ),
+        Path::new("/sdk/root/platform-tools/adb")
+    );
+
+    let empty_env: HashMap<String, String> = HashMap::new();
+    assert_eq!(
+        resolve_adb_path_with(|k| empty_env.get(k).cloned(), |_| false),
+        Path::new("adb")
+    );
+}
+
+#[tokio::test]
+async fn adb_device_driver_full_timeout_no_200ms_cap_and_persists_device_id() {
+    let (_tmp, db, _settings) = setup_test_db().await;
+    let fake_adb = Arc::new(TestAdbClient::new(
+        "com.example.shop",
+        "HomeActivity",
+        HOME_XML,
+    ));
+    let devices = DeviceService::with_adapters(
+        db.clone(),
+        fake_adb.clone(),
+        Arc::new(NoopEmulatorManager),
+        Arc::new(ExperimentalIosStub::new()),
+    );
+    let dev_id = devices
+        .discover_devices(None)
+        .await
+        .expect("discover")
+        .devices[0]
+        .id
+        .clone();
+
+    let driver = AdbDeviceDriver::new(devices);
+    let flows = FlowService::new(db.clone());
+    let rec = RecordingService::new(db.clone());
+
+    let expected = rec
+        .upsert_screen(
+            &ScreenSnapshot {
+                package_name: "com.example.shop".to_owned(),
+                activity_name: Some("SearchResultsActivity".to_owned()),
+                title: None,
+                hierarchy_xml: Some(SEARCH_RESULTS_XML.to_owned()),
+                elements: vec![],
+                app_version: None,
+                android_version: Some("14".to_owned()),
+                device_id: Some(dev_id.clone()),
+                metadata: json!({}),
+            },
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("expected");
+
+    // 1 initial fg entry for verify_or_switch_app, then 25 Home polls (~250ms) before SearchResults matches
+    fake_adb.push_fg("com.example.shop", Some("HomeActivity"));
+    for _ in 0..25 {
+        fake_adb.push_xml(HOME_XML);
+        fake_adb.push_fg("com.example.shop", Some("HomeActivity"));
+    }
+    fake_adb.push_xml(SEARCH_RESULTS_XML);
+    fake_adb.push_fg("com.example.shop", Some("SearchResultsActivity"));
+
+    let flow = flows
+        .create_flow(&CreateFlowRequest {
+            user_uuid_id: None,
+            slug: None,
+            name: "Slow Screen Flow".to_owned(),
+            description: None,
+            package_name: "com.example.shop".to_owned(),
+            allow_dangerous_actions: false,
+            config: json!({}),
+            steps: vec![CreateFlowStepRequest {
+                step_order: Some(1),
+                name: "open_search".to_owned(),
+                shared_step_id: None,
+                child_flow_id: None,
+                action_type: "tap".to_owned(),
+                selector: json!({ "x": 100, "y": 200 }),
+                params: json!({}),
+                expected_screen_id: Some(expected.id.clone()),
+                timeout_ms: 1500,
+                max_retries: 0,
+                is_dangerous: false,
+                repeatable: true,
+            }],
+            inputs: vec![],
+        })
+        .await
+        .expect("flow");
+
+    let res = flows
+        .execute_flow(
+            &flow.id,
+            &ExecuteFlowRequest {
+                device_id: dev_id.clone(),
+                run_id: Some("run-full-timeout".to_owned()),
+                user_uuid_id: None,
+                inputs: json!({}),
+                active_branches: None,
+                app_version: Some("1.0.0".to_owned()),
+                android_version: Some("14".to_owned()),
+                step_simulations: vec![],
+            },
+            &driver,
+        )
+        .await
+        .expect("execute slow screen");
+
+    assert_eq!(res.status, "completed");
+    assert_eq!(
+        res.completed_steps[0].outcome_kind,
+        ActionOutcomeKind::ConfirmedArrival
+    );
+    assert!(
+        res.completed_steps[0].wait_elapsed_ms >= 200,
+        "wait_elapsed_ms={} should exceed old 200ms cap",
+        res.completed_steps[0].wait_elapsed_ms
+    );
+
+    let sqlite = db.as_sqlite().expect("sqlite");
+    let persisted_dev_id: Option<String> = sqlx::query("SELECT device_id FROM runs WHERE id = ?")
+        .bind("run-full-timeout")
+        .fetch_one(sqlite)
+        .await
+        .expect("row")
+        .try_get("device_id")
+        .expect("col");
+    assert_eq!(persisted_dev_id.as_deref(), Some(dev_id.as_str()));
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn auto_screen_capture_on_device_actions_creates_real_transitions_and_command_sent() {
+    let (_tmp, db, settings) = setup_test_db().await;
+    let fake_adb = Arc::new(TestAdbClient::new(
+        "com.example.shop",
+        "HomeActivity",
+        HOME_XML,
+    ));
+    // Before action: HomeActivity + HOME_XML; After action: SearchResultsActivity + SEARCH_RESULTS_XML
+    fake_adb.push_fg("com.example.shop", Some(".HomeActivity"));
+    fake_adb.push_xml(HOME_XML);
+    fake_adb.push_fg("com.example.shop", Some(".SearchResultsActivity"));
+    fake_adb.push_xml(SEARCH_RESULTS_XML);
+
+    let devices = DeviceService::with_adapters(
+        db.clone(),
+        fake_adb.clone(),
+        Arc::new(NoopEmulatorManager),
+        Arc::new(ExperimentalIosStub::new()),
+    );
+    let dev_id = devices
+        .discover_devices(None)
+        .await
+        .expect("discover")
+        .devices[0]
+        .id
+        .clone();
+
+    let system = SystemService::new(settings, db.clone(), RemoteClients::default());
+    let app = build_router(AppState::new(system, LogHub::new()).with_devices(devices));
+
+    // Call POST /devices/{id}/actions with NO from_screen / to_screen
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/devices/{dev_id}/actions"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "action": { "type": "tap", "x": 200, "y": 300 }
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = read_json(res).await;
+    let obs_id = body["data"]["observation_id"]
+        .as_str()
+        .expect("obs id")
+        .to_owned();
+
+    let rec = RecordingService::new(db.clone());
+    let obs = rec
+        .list_observations(Some("com.example.shop"), None, 10)
+        .await
+        .expect("obs");
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].id, obs_id);
+    assert_eq!(obs[0].outcome_kind, ActionOutcomeKind::CommandSent);
+
+    let screens = rec
+        .list_screens(Some("com.example.shop"))
+        .await
+        .expect("screens");
+    assert_eq!(screens.len(), 2);
+    assert!(
+        screens
+            .iter()
+            .any(|s| s.activity_name.as_deref() == Some(".HomeActivity"))
+    );
+    assert!(
+        screens
+            .iter()
+            .any(|s| s.activity_name.as_deref() == Some(".SearchResultsActivity"))
+    );
+
+    let transitions = rec
+        .list_transitions(Some("com.example.shop"), None)
+        .await
+        .expect("transitions");
+    assert_eq!(transitions.len(), 1);
+    assert_eq!(transitions[0].success_count, 0);
+    assert_eq!(
+        transitions[0].last_outcome_kind,
+        Some(ActionOutcomeKind::CommandSent)
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn secret_inputs_and_sensitive_patterns_are_redacted_in_observations() {
+    let (_tmp, db, _settings) = setup_test_db().await;
+    let secret_val = "SuperSecretPin_998877";
+    let secret_xml = r#"<hierarchy><node resource-id="com.example.bank:id/pin_box" class="android.widget.EditText" text="password=InlineSecret_123"/></hierarchy>"#;
+    let fake_adb = Arc::new(TestAdbClient::new(
+        "com.example.bank",
+        "LoginActivity",
+        secret_xml,
+    ));
+    let devices = DeviceService::with_adapters(
+        db.clone(),
+        fake_adb.clone(),
+        Arc::new(NoopEmulatorManager),
+        Arc::new(ExperimentalIosStub::new()),
+    );
+    let dev_id = devices
+        .discover_devices(None)
+        .await
+        .expect("discover")
+        .devices[0]
+        .id
+        .clone();
+
+    let driver = AdbDeviceDriver::new(devices);
+    let flows = FlowService::new(db.clone());
+
+    let flow = flows
+        .create_flow(&CreateFlowRequest {
+            user_uuid_id: None,
+            slug: None,
+            name: "Bank Login".to_owned(),
+            description: None,
+            package_name: "com.example.bank".to_owned(),
+            allow_dangerous_actions: false,
+            config: json!({}),
+            steps: vec![CreateFlowStepRequest {
+                step_order: Some(1),
+                name: "enter_pin".to_owned(),
+                shared_step_id: None,
+                child_flow_id: None,
+                action_type: "type_text".to_owned(),
+                selector: json!({ "id": "pin_box", "token": "Bearer Tok_ABC123" }),
+                params: json!({ "text": "{{pin}}", "password": "{{pin}}" }),
+                expected_screen_id: None,
+                timeout_ms: 500,
+                max_retries: 0,
+                is_dangerous: false,
+                repeatable: true,
+            }],
+            inputs: vec![FlowInputSpec {
+                id: None,
+                flow_id: None,
+                input_key: "pin".to_owned(),
+                input_type: "string".to_owned(),
+                is_required: true,
+                is_secret: true,
+                default_value: None,
+                branch_name: None,
+                description: None,
+                created_at: None,
+                updated_at: None,
+            }],
+        })
+        .await
+        .expect("create flow");
+
+    let res = flows
+        .execute_flow(
+            &flow.id,
+            &ExecuteFlowRequest {
+                device_id: dev_id,
+                run_id: Some("run-secret-check".to_owned()),
+                user_uuid_id: None,
+                inputs: json!({ "pin": secret_val }),
+                active_branches: None,
+                app_version: None,
+                android_version: None,
+                step_simulations: vec![],
+            },
+            &driver,
+        )
+        .await
+        .expect("execute");
+    assert_eq!(res.status, "completed");
+
+    // Verify real secret WAS delivered to the ADB driver
+    assert!(
+        fake_adb
+            .executed
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|(_, a)| matches!(a, AdbAction::TypeText { text } if text == secret_val))
+    );
+
+    // Verify persisted observations & run_steps NEVER contain raw secret or sensitive patterns
+    let obs = flows
+        .recording()
+        .list_observations(Some("com.example.bank"), None, 20)
+        .await
+        .expect("obs");
+    assert_eq!(obs.len(), 1);
+    let sel_str = obs[0].selector.to_string();
+    let payload_str = obs[0].action_payload.to_string();
+    assert!(!sel_str.contains("Tok_ABC123"));
+    assert!(!payload_str.contains(secret_val));
+    assert!(payload_str.contains("[redacted]"));
+
+    // Verify upsert_screen redacts password=... inside hierarchy_xml
+    let rec = RecordingService::new(db.clone());
+    let scr = rec
+        .upsert_screen(
+            &ScreenSnapshot {
+                package_name: "com.example.bank".to_owned(),
+                activity_name: Some("LoginActivity".to_owned()),
+                title: None,
+                hierarchy_xml: Some(secret_xml.to_owned()),
+                elements: vec![],
+                app_version: None,
+                android_version: None,
+                device_id: None,
+                metadata: json!({}),
+            },
+            None,
+            Utc::now(),
+        )
+        .await
+        .expect("upsert");
+    assert!(
+        !scr.hierarchy_xml
+            .as_deref()
+            .unwrap_or("")
+            .contains("InlineSecret_123")
+    );
+
+    db.close().await;
+}
+
+struct ReplanDriver {
+    calls: AtomicUsize,
+    wrong_screen: ScreenSnapshot,
+    dest_screen: ScreenSnapshot,
+}
+
+impl DeviceDriver for ReplanDriver {
+    fn execute_action<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _package_name: &'a str,
+        action_type: &'a str,
+        _selector: &'a Value,
+        _params: &'a Value,
+    ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let wrong = self.wrong_screen.clone();
+        let dest = self.dest_screen.clone();
+        let action_owned = action_type.to_owned();
+        Box::pin(async move {
+            // Call 1: transient Unknown failure -> auto_retry_allowed retries!
+            if n == 1 {
+                return Err(DriverError::CommandFailed("transient glitch".to_owned()));
+            }
+            // Call 2 (retry of step 1): WrongScreen -> triggers replan from wrong_screen -> dest_screen!
+            if n == 2 {
+                return Ok(DriverActionAck {
+                    duration_ms: 10,
+                    recovery_ms: 50,
+                    immediate_screen: Some(wrong),
+                });
+            }
+            // Call 3 (replanned edge from wrong_screen -> dest_screen): ConfirmedArrival!
+            assert_eq!(action_owned, "recover_to_dest");
+            Ok(DriverActionAck {
+                duration_ms: 12,
+                recovery_ms: 0,
+                immediate_screen: Some(dest),
+            })
+        })
+    }
+
+    fn capture_screen<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _expected_package: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<ScreenSnapshot>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn current_app_package<'a>(
+        &'a self,
+        _device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, DriverError>> {
+        Box::pin(async { Ok(Some("com.example.shop".to_owned())) })
+    }
+
+    fn launch_app<'a>(
+        &'a self,
+        _device_id: &'a str,
+        _package_name: &'a str,
+    ) -> BoxFuture<'a, Result<(), DriverError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn navigate_route_retries_and_replans_on_wrong_screen() {
+    let (_tmp, db, _settings) = setup_test_db().await;
+    insert_test_device(&db, "dev-1").await;
+    let flows = FlowService::new(db.clone());
+    let rec = RecordingService::new(db.clone());
+
+    let home = home_snapshot();
+    let wrong = ScreenSnapshot {
+        package_name: "com.example.shop".to_owned(),
+        activity_name: Some("PromoPopupActivity".to_owned()),
+        title: Some("Promo".to_owned()),
+        hierarchy_xml: None,
+        elements: vec![ScreenElement {
+            resource_id: Some("com.example.shop:id/dismiss_promo".to_owned()),
+            class_name: Some("android.widget.Button".to_owned()),
+            text: Some("Dismiss".to_owned()),
+            clickable: true,
+            ..Default::default()
+        }],
+        app_version: Some("1.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        device_id: Some("dev-1".to_owned()),
+        metadata: json!({}),
+    };
+    let dest = search_results_snapshot("Rust", vec!["Item"]);
+
+    let home_rec = rec.upsert_screen(&home, None, Utc::now()).await.expect("h");
+    let wrong_rec = rec
+        .upsert_screen(&wrong, None, Utc::now())
+        .await
+        .expect("w");
+    let dest_rec = rec.upsert_screen(&dest, None, Utc::now()).await.expect("d");
+
+    // Primary route home -> dest
+    rec.record_observation(&ScreenObservation {
+        id: None,
+        user_uuid_id: None,
+        run_id: None,
+        device_id: Some("dev-1".to_owned()),
+        package_name: "com.example.shop".to_owned(),
+        app_version: Some("1.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        from_screen: None,
+        from_screen_id: Some(home_rec.id.clone()),
+        to_screen: None,
+        to_screen_id: Some(dest_rec.id.clone()),
+        expected_screen_id: None,
+        transition_id: None,
+        action_type: "tap".to_owned(),
+        selector: json!({ "id": "search_btn" }),
+        action_payload: json!({}),
+        outcome_kind: ActionOutcomeKind::ConfirmedArrival,
+        duration_ms: 100,
+        recovery_ms: 0,
+        repeatable: true,
+        is_dangerous: false,
+        is_relaunch: false,
+        context: json!({}),
+        observed_at: None,
+    })
+    .await
+    .expect("edge 1");
+
+    // Recovery route wrong -> dest
+    rec.record_observation(&ScreenObservation {
+        id: None,
+        user_uuid_id: None,
+        run_id: None,
+        device_id: Some("dev-1".to_owned()),
+        package_name: "com.example.shop".to_owned(),
+        app_version: Some("1.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        from_screen: None,
+        from_screen_id: Some(wrong_rec.id.clone()),
+        to_screen: None,
+        to_screen_id: Some(dest_rec.id.clone()),
+        expected_screen_id: None,
+        transition_id: None,
+        action_type: "recover_to_dest".to_owned(),
+        selector: json!({ "id": "dismiss_promo" }),
+        action_payload: json!({}),
+        outcome_kind: ActionOutcomeKind::ConfirmedArrival,
+        duration_ms: 120,
+        recovery_ms: 0,
+        repeatable: true,
+        is_dangerous: false,
+        is_relaunch: false,
+        context: json!({}),
+        observed_at: None,
+    })
+    .await
+    .expect("edge 2");
+
+    let driver = ReplanDriver {
+        calls: AtomicUsize::new(0),
+        wrong_screen: wrong,
+        dest_screen: dest,
+    };
+
+    let nav_res = flows
+        .navigate_route(
+            &autodroid::domain::models::NavigateRouteRequest {
+                device_id: "dev-1".to_owned(),
+                run_id: Some("run-replan".to_owned()),
+                user_uuid_id: None,
+                plan_request: RoutePlanRequest {
+                    package_name: "com.example.shop".to_owned(),
+                    current_screen_id: home_rec.id,
+                    destination_screen_id: dest_rec.id,
+                    app_version: Some("1.0".to_owned()),
+                    android_version: Some("14".to_owned()),
+                    device_id: Some("dev-1".to_owned()),
+                    allow_dangerous_actions: false,
+                    allow_relaunch: false,
+                    app_entry_screen_id: None,
+                    relaunch_startup_ms: None,
+                    max_alternatives: Some(2),
+                    candidate_limit: None,
+                    now: None,
+                },
+                timeout_ms_per_step: Some(500),
+                step_simulations: vec![],
+            },
+            &driver,
+        )
+        .await
+        .expect("navigate with retry and replan");
+
+    assert_eq!(nav_res.status, "completed");
+    assert_eq!(driver.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(nav_res.completed_steps.len(), 1);
+    assert_eq!(nav_res.completed_steps[0].action_type, "recover_to_dest");
+
+    db.close().await;
+}
+
+#[test]
+fn planner_determinism_device_and_android_weights_and_python_v1_benchmark() {
+    let now = Utc::now();
+    let planner = WeightedDijkstraPlanner::new();
+
+    // Equal-cost routes tie-break 100% deterministically across repeated invocations
+    let equal_edges = vec![
+        make_edge(
+            "edge-b",
+            "home",
+            "dest",
+            20,
+            0,
+            500,
+            500.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "edge-a",
+            "home",
+            "dest",
+            20,
+            0,
+            500,
+            500.0,
+            true,
+            Some("1.0"),
+        ),
+    ];
+    let req = RoutePlanRequest {
+        package_name: "com.example.app".to_owned(),
+        current_screen_id: "home".to_owned(),
+        destination_screen_id: "dest".to_owned(),
+        app_version: Some("1.0".to_owned()),
+        android_version: Some("14".to_owned()),
+        device_id: Some("dev-1".to_owned()),
+        allow_dangerous_actions: false,
+        allow_relaunch: false,
+        app_entry_screen_id: None,
+        relaunch_startup_ms: None,
+        max_alternatives: Some(2),
+        candidate_limit: None,
+        now: Some(now),
+    };
+    let first_id = planner
+        .plan(&req, &equal_edges, &[])
+        .expect("plan")
+        .selected_steps[0]
+        .transition_id
+        .clone();
+    for _ in 0..20 {
+        assert_eq!(
+            planner
+                .plan(&req, &equal_edges, &[])
+                .expect("plan")
+                .selected_steps[0]
+                .transition_id,
+            first_id
+        );
+    }
+
+    // Device ID and Android version weights favor matching device context
+    let mut edge_other_dev = make_edge(
+        "other-dev",
+        "home",
+        "dest",
+        15,
+        0,
+        400,
+        500.0,
+        true,
+        Some("1.0"),
+    );
+    edge_other_dev.last_device_id = Some("emulator-5554".to_owned());
+    edge_other_dev.last_android_version = Some("12".to_owned());
+
+    let mut edge_redmi = make_edge(
+        "redmi-dev",
+        "home",
+        "dest",
+        15,
+        0,
+        420,
+        500.0,
+        true,
+        Some("1.0"),
+    );
+    edge_redmi.last_device_id = Some("redmi-note-13".to_owned());
+    edge_redmi.last_android_version = Some("14".to_owned());
+
+    let redmi_req = RoutePlanRequest {
+        device_id: Some("redmi-note-13".to_owned()),
+        android_version: Some("14".to_owned()),
+        ..req.clone()
+    };
+    let chosen = planner
+        .plan(&redmi_req, &[edge_other_dev, edge_redmi], &[])
+        .expect("device weighted plan");
+    assert_eq!(chosen.selected_steps[0].transition_id, "redmi-dev");
+
+    // Python v1 vs FewestSteps vs WeightedDijkstra across Redmi and Emulator profiles
+    let bench_edges = vec![
+        make_edge(
+            "shortcut-fast-1",
+            "home",
+            "checkout",
+            35,
+            65,
+            250,
+            2800.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "shortcut-fast-2",
+            "home",
+            "checkout",
+            30,
+            70,
+            300,
+            2800.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "shortcut-fast-3",
+            "home",
+            "checkout",
+            25,
+            75,
+            350,
+            2800.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "reliable-1",
+            "home",
+            "cart",
+            96,
+            4,
+            600,
+            400.0,
+            true,
+            Some("1.0"),
+        ),
+        make_edge(
+            "reliable-2",
+            "cart",
+            "checkout",
+            96,
+            4,
+            600,
+            400.0,
+            true,
+            Some("1.0"),
+        ),
+    ];
+    let tasks = vec![
+        BenchmarkTaskSpec {
+            name: "redmi_task".to_owned(),
+            request: RoutePlanRequest {
+                current_screen_id: "home".to_owned(),
+                destination_screen_id: "checkout".to_owned(),
+                device_id: Some("redmi-1".to_owned()),
+                ..req.clone()
+            },
+            transitions: bench_edges.clone(),
+            observations: vec![],
+            trials: 150,
+            device_profile: Some("redmi".to_owned()),
+        },
+        BenchmarkTaskSpec {
+            name: "emulator_task".to_owned(),
+            request: RoutePlanRequest {
+                current_screen_id: "home".to_owned(),
+                destination_screen_id: "checkout".to_owned(),
+                device_id: Some("emulator-5554".to_owned()),
+                ..req
+            },
+            transitions: bench_edges,
+            observations: vec![],
+            trials: 150,
+            device_profile: Some("emulator".to_owned()),
+        },
+    ];
+    let res = run_planner_benchmark(&tasks, 99).expect("benchmark");
+    assert_eq!(res.python_v1.planner_version, "python-v1-duration-top3");
+    assert!(res.weighted_wins_on_confirmed_arrival_rate);
+    assert!(res.weighted_wins_on_median_ms);
+    assert!(res.weighted_wins_on_p95_ms);
+    assert!(res.by_device_profile.contains_key("redmi"));
+    assert!(res.by_device_profile.contains_key("emulator"));
+}
+
+#[tokio::test]
+async fn flow_type_validation_nested_child_cycle_and_x_uuid_header() {
+    let (_tmp, db, settings) = setup_test_db().await;
+    let flows = FlowService::new(db.clone());
+
+    let child = flows
+        .create_flow(&CreateFlowRequest {
+            user_uuid_id: None,
+            slug: None,
+            name: "Child Flow".to_owned(),
+            description: None,
+            package_name: "com.example.mail".to_owned(),
+            allow_dangerous_actions: false,
+            config: json!({}),
+            steps: vec![CreateFlowStepRequest {
+                step_order: Some(1),
+                name: "child_step".to_owned(),
+                shared_step_id: None,
+                child_flow_id: None,
+                action_type: "tap".to_owned(),
+                selector: json!({}),
+                params: json!({ "retries": "{{count}}" }),
+                expected_screen_id: None,
+                timeout_ms: 500,
+                max_retries: 0,
+                is_dangerous: false,
+                repeatable: true,
+            }],
+            inputs: vec![FlowInputSpec {
+                id: None,
+                flow_id: None,
+                input_key: "count".to_owned(),
+                input_type: "integer".to_owned(),
+                is_required: true,
+                is_secret: false,
+                default_value: None,
+                branch_name: None,
+                description: None,
+                created_at: None,
+                updated_at: None,
+            }],
+        })
+        .await
+        .expect("child");
+
+    let parent = flows
+        .create_flow(&CreateFlowRequest {
+            user_uuid_id: None,
+            slug: None,
+            name: "Parent Flow".to_owned(),
+            description: None,
+            package_name: "com.example.files".to_owned(),
+            allow_dangerous_actions: false,
+            config: json!({}),
+            steps: vec![CreateFlowStepRequest {
+                step_order: Some(1),
+                name: "call_child".to_owned(),
+                shared_step_id: None,
+                child_flow_id: Some(child.id.clone()),
+                action_type: "child_flow".to_owned(),
+                selector: json!({}),
+                params: json!({}),
+                expected_screen_id: None,
+                timeout_ms: 500,
+                max_retries: 0,
+                is_dangerous: false,
+                repeatable: true,
+            }],
+            inputs: vec![],
+        })
+        .await
+        .expect("parent");
+
+    // Wrong type for integer input on nested child flow is rejected
+    let type_err = flows
+        .plan_composed_flows(&ComposeRunRequest {
+            device_id: "dev-1".to_owned(),
+            run_id: None,
+            user_uuid_id: None,
+            flows: vec![ComposeFlowItem {
+                flow_id: parent.id.clone(),
+                inputs: json!({ "count": "not_an_int" }),
+                active_branches: None,
+            }],
+            shared_inputs: json!({}),
+            stop_on_failure: true,
+            app_version: None,
+            android_version: None,
+            step_simulations: vec![],
+        })
+        .await
+        .expect_err("type validation must reject string for integer input");
+    assert!(matches!(type_err, FlowError::Validation(_)));
+
+    // Missing nested child flow input is rejected before device interaction
+    let missing_err = flows
+        .plan_composed_flows(&ComposeRunRequest {
+            device_id: "dev-1".to_owned(),
+            run_id: None,
+            user_uuid_id: None,
+            flows: vec![ComposeFlowItem {
+                flow_id: parent.id.clone(),
+                inputs: json!({}),
+                active_branches: None,
+            }],
+            shared_inputs: json!({}),
+            stop_on_failure: true,
+            app_version: None,
+            android_version: None,
+            step_simulations: vec![],
+        })
+        .await
+        .expect_err("missing nested child input must fail");
+    assert!(matches!(
+        missing_err,
+        FlowError::MissingRequiredInputs { .. }
+    ));
+
+    // Cycle detection on child_flow_id in plan_composed_flows
+    flows
+        .update_flow(
+            &child.id,
+            &autodroid::domain::models::UpdateFlowRequest {
+                steps: Some(vec![CreateFlowStepRequest {
+                    step_order: Some(1),
+                    name: "loop_back".to_owned(),
+                    shared_step_id: None,
+                    child_flow_id: Some(parent.id.clone()),
+                    action_type: "child_flow".to_owned(),
+                    selector: json!({}),
+                    params: json!({}),
+                    expected_screen_id: None,
+                    timeout_ms: 500,
+                    max_retries: 0,
+                    is_dangerous: false,
+                    repeatable: true,
+                }]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update cycle");
+    let cycle_err = flows
+        .plan_composed_flows(&ComposeRunRequest {
+            device_id: "dev-1".to_owned(),
+            run_id: None,
+            user_uuid_id: None,
+            flows: vec![ComposeFlowItem {
+                flow_id: parent.id,
+                inputs: json!({ "count": 2 }),
+                active_branches: None,
+            }],
+            shared_inputs: json!({}),
+            stop_on_failure: true,
+            app_version: None,
+            android_version: None,
+            step_simulations: vec![],
+        })
+        .await
+        .expect_err("cycle must be rejected");
+    assert!(cycle_err.to_string().contains("cycle detected"));
+
+    // Verify x-uuid header overrides untrusted JSON user_uuid_id in flow_routes
+    let system = SystemService::new(settings, db.clone(), RemoteClients::default());
+    let app = build_router(AppState::new(system, LogHub::new()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/flows")
+                .header("content-type", "application/json")
+                .header("x-uuid", "trusted-header-uuid")
+                .body(Body::from(
+                    json!({
+                        "user_uuid_id": "spoofed-body-uuid",
+                        "name": "Header Auth Flow",
+                        "package_name": "com.example.shop",
+                        "steps": [],
+                        "inputs": []
+                    })
+                    .to_string(),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created = read_json(res).await;
+    assert_eq!(created["data"]["user_uuid_id"], "trusted-header-uuid");
 
     db.close().await;
 }

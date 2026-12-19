@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -325,6 +326,8 @@ pub struct BenchmarkTaskSpec {
     #[serde(default)]
     pub observations: Vec<ActionObservation>,
     pub trials: usize,
+    #[serde(default)]
+    pub device_profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -340,12 +343,26 @@ pub struct BenchmarkPlannerMetrics {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProfileBenchmarkSummary {
+    pub fewest_steps: BenchmarkPlannerMetrics,
+    pub python_v1: BenchmarkPlannerMetrics,
+    pub weighted_dijkstra: BenchmarkPlannerMetrics,
+    pub weighted_wins_on_confirmed_arrival_rate: bool,
+    pub weighted_wins_on_median_ms: bool,
+    pub weighted_wins_on_p95_ms: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BenchmarkComparisonResult {
     pub seed: u64,
     pub fewest_steps: BenchmarkPlannerMetrics,
+    pub python_v1: BenchmarkPlannerMetrics,
     pub weighted_dijkstra: BenchmarkPlannerMetrics,
+    pub weighted_wins_on_confirmed_arrival_rate: bool,
     pub weighted_wins_on_median_ms: bool,
     pub weighted_wins_on_p95_ms: bool,
+    #[serde(default)]
+    pub by_device_profile: BTreeMap<String, ProfileBenchmarkSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

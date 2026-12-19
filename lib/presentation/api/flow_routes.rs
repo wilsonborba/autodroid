@@ -1,9 +1,11 @@
 use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::core::logs::Redactor;
 use crate::core::response::{ApiError, ApiResponse};
 use crate::domain::models::{
     ActionObservation, ActionOutcomeKind, BenchmarkComparisonResult, BenchmarkTaskSpec,
@@ -14,10 +16,34 @@ use crate::domain::models::{
     SingleRequestExecutionResult, UpdateFlowRequest, UpdateSharedStepRequest,
 };
 use crate::domain::services::{
-    FlowError, FlowService, PlannerError, RecordingError, RecordingService, ScriptedDeviceDriver,
+    AdbDeviceDriver, FlowError, FlowService, PlannerError, RecordingError, RecordingService,
     compute_screen_fingerprint, match_screen, run_planner_benchmark,
 };
 use crate::presentation::api::AppState;
+
+fn extract_user_uuid(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-uuid")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn flow_service(state: &AppState) -> FlowService {
+    let redactor = Redactor::from_settings(state.system.settings());
+    FlowService::with_redactor(state.system.db().clone(), redactor)
+}
+
+fn recording_service(state: &AppState) -> RecordingService {
+    let redactor = Redactor::from_settings(state.system.settings());
+    RecordingService::with_redactor(state.system.db().clone(), redactor)
+}
+
+fn adb_driver(state: &AppState) -> AdbDeviceDriver {
+    let redactor = Redactor::from_settings(state.system.settings());
+    AdbDeviceDriver::new(state.devices.clone().with_redactor(redactor))
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct LookupQuery {
@@ -156,9 +182,11 @@ fn map_flow_error(err: FlowError) -> ApiError {
 
 async fn create_flow_handler(
     State(state): State<AppState>,
-    Json(payload): Json<CreateFlowRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<CreateFlowRequest>,
 ) -> Result<ApiResponse<SavedFlow>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
     let flow = svc.create_flow(&payload).await.map_err(map_flow_error)?;
     Ok(ApiResponse::created(
         "flow_created",
@@ -171,7 +199,7 @@ async fn list_flows_handler(
     State(state): State<AppState>,
     Query(query): Query<LookupQuery>,
 ) -> Result<ApiResponse<Vec<SavedFlow>>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let flows = svc
         .list_flows(query.app_package.as_deref(), query.q.as_deref())
         .await
@@ -187,7 +215,7 @@ async fn get_flow_handler(
     State(state): State<AppState>,
     Path(flow_id): Path<String>,
 ) -> Result<ApiResponse<SavedFlow>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let flow = svc.get_flow(&flow_id).await.map_err(map_flow_error)?;
     Ok(ApiResponse::ok(
         "flow_retrieved",
@@ -201,7 +229,7 @@ async fn update_flow_handler(
     Path(flow_id): Path<String>,
     Json(payload): Json<UpdateFlowRequest>,
 ) -> Result<ApiResponse<SavedFlow>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let flow = svc
         .update_flow(&flow_id, &payload)
         .await
@@ -213,7 +241,7 @@ async fn delete_flow_handler(
     State(state): State<AppState>,
     Path(flow_id): Path<String>,
 ) -> Result<ApiResponse<Value>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     svc.delete_flow(&flow_id).await.map_err(map_flow_error)?;
     Ok(ApiResponse::ok(
         "flow_deleted",
@@ -224,9 +252,11 @@ async fn delete_flow_handler(
 
 async fn create_step_handler(
     State(state): State<AppState>,
-    Json(payload): Json<CreateSharedStepRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<CreateSharedStepRequest>,
 ) -> Result<ApiResponse<SharedStep>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
     let step = svc
         .create_shared_step(&payload)
         .await
@@ -242,7 +272,7 @@ async fn list_steps_handler(
     State(state): State<AppState>,
     Query(query): Query<LookupQuery>,
 ) -> Result<ApiResponse<Vec<SharedStep>>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let steps = svc
         .list_shared_steps(query.app_package.as_deref(), query.q.as_deref())
         .await
@@ -258,7 +288,7 @@ async fn get_step_handler(
     State(state): State<AppState>,
     Path(step_id): Path<String>,
 ) -> Result<ApiResponse<SharedStep>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let step = svc
         .get_shared_step(&step_id)
         .await
@@ -275,7 +305,7 @@ async fn update_step_handler(
     Path(step_id): Path<String>,
     Json(payload): Json<UpdateSharedStepRequest>,
 ) -> Result<ApiResponse<SharedStep>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let step = svc
         .update_shared_step(&step_id, &payload)
         .await
@@ -291,7 +321,7 @@ async fn delete_step_handler(
     State(state): State<AppState>,
     Path(step_id): Path<String>,
 ) -> Result<ApiResponse<Value>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     svc.delete_shared_step(&step_id)
         .await
         .map_err(map_flow_error)?;
@@ -306,17 +336,19 @@ async fn plan_route_handler(
     State(state): State<AppState>,
     Json(payload): Json<RoutePlanRequest>,
 ) -> Result<ApiResponse<RoutePlanResult>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    let svc = flow_service(&state);
     let plan = svc.plan_route(&payload).await.map_err(map_flow_error)?;
     Ok(ApiResponse::ok("route_planned", "Route planned.", plan))
 }
 
 async fn navigate_route_handler(
     State(state): State<AppState>,
-    Json(payload): Json<NavigateRouteRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<NavigateRouteRequest>,
 ) -> Result<ApiResponse<SingleRequestExecutionResult>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
-    let driver = ScriptedDeviceDriver::from_outcomes(payload.step_simulations.clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
+    let driver = adb_driver(&state);
     let result = svc
         .navigate_route(&payload, &driver)
         .await
@@ -347,9 +379,11 @@ async fn benchmark_routes_handler(
 
 async fn record_observation_handler(
     State(state): State<AppState>,
-    Json(payload): Json<ScreenObservation>,
+    headers: HeaderMap,
+    Json(mut payload): Json<ScreenObservation>,
 ) -> Result<ApiResponse<RecordObservationResult>, ApiError> {
-    let svc = RecordingService::new(state.system.db().clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = recording_service(&state);
     let recorded = svc
         .record_observation(&payload)
         .await
@@ -365,7 +399,7 @@ async fn list_observations_handler(
     State(state): State<AppState>,
     Query(query): Query<ObservationListQuery>,
 ) -> Result<ApiResponse<Vec<ActionObservation>>, ApiError> {
-    let svc = RecordingService::new(state.system.db().clone());
+    let svc = recording_service(&state);
     let rows = svc
         .list_observations(
             query.package_name.as_deref(),
@@ -385,7 +419,7 @@ async fn list_screens_handler(
     State(state): State<AppState>,
     Query(query): Query<ScreenListQuery>,
 ) -> Result<ApiResponse<Vec<RecordedScreen>>, ApiError> {
-    let svc = RecordingService::new(state.system.db().clone());
+    let svc = recording_service(&state);
     let screens = svc
         .list_screens(query.package_name.as_deref())
         .await
@@ -401,7 +435,7 @@ async fn get_screen_handler(
     State(state): State<AppState>,
     Path(screen_id): Path<String>,
 ) -> Result<ApiResponse<RecordedScreen>, ApiError> {
-    let svc = RecordingService::new(state.system.db().clone());
+    let svc = recording_service(&state);
     let screen = svc
         .get_screen(&screen_id)
         .await
@@ -420,7 +454,7 @@ async fn match_screen_handler(
     State(state): State<AppState>,
     Json(snapshot): Json<ScreenSnapshot>,
 ) -> Result<ApiResponse<ScreenMatchResponseData>, ApiError> {
-    let svc = RecordingService::new(state.system.db().clone());
+    let svc = recording_service(&state);
     let candidates = svc
         .list_screens(Some(&snapshot.package_name))
         .await
@@ -442,7 +476,7 @@ async fn list_transitions_handler(
     State(state): State<AppState>,
     Query(query): Query<TransitionListQuery>,
 ) -> Result<ApiResponse<Vec<RecordedTransition>>, ApiError> {
-    let svc = RecordingService::new(state.system.db().clone());
+    let svc = recording_service(&state);
     let transitions = svc
         .list_transitions(
             query.package_name.as_deref(),
@@ -459,9 +493,11 @@ async fn list_transitions_handler(
 
 async fn compose_plan_handler(
     State(state): State<AppState>,
-    Json(payload): Json<ComposeRunRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<ComposeRunRequest>,
 ) -> Result<ApiResponse<ComposeRunPlan>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
     let plan = svc
         .plan_composed_flows(&payload)
         .await
@@ -475,10 +511,12 @@ async fn compose_plan_handler(
 
 async fn compose_execute_handler(
     State(state): State<AppState>,
-    Json(payload): Json<ComposeRunRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<ComposeRunRequest>,
 ) -> Result<ApiResponse<SingleRequestExecutionResult>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
-    let driver = ScriptedDeviceDriver::from_outcomes(payload.step_simulations.clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
+    let driver = adb_driver(&state);
     let result = svc
         .execute_composed_flows(&payload, &driver)
         .await
@@ -493,10 +531,12 @@ async fn compose_execute_handler(
 async fn execute_flow_handler(
     State(state): State<AppState>,
     Path(flow_id): Path<String>,
-    Json(payload): Json<ExecuteFlowRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<ExecuteFlowRequest>,
 ) -> Result<ApiResponse<SingleRequestExecutionResult>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
-    let driver = ScriptedDeviceDriver::from_outcomes(payload.step_simulations.clone());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
+    let driver = adb_driver(&state);
     let result = svc
         .execute_flow(&flow_id, &payload, &driver)
         .await
@@ -511,10 +551,12 @@ async fn execute_flow_handler(
 async fn device_action_handler(
     State(state): State<AppState>,
     Path(device_id): Path<String>,
-    Json(payload): Json<SingleActionRequest>,
+    headers: HeaderMap,
+    Json(mut payload): Json<SingleActionRequest>,
 ) -> Result<ApiResponse<SingleActionResponseData>, ApiError> {
-    let svc = FlowService::new(state.system.db().clone());
-    let driver = ScriptedDeviceDriver::from_outcomes(Vec::new());
+    payload.user_uuid_id = extract_user_uuid(&headers);
+    let svc = flow_service(&state);
+    let driver = adb_driver(&state);
     let (observation, step_outcome) = svc
         .execute_single_action(&device_id, &payload, &driver)
         .await
@@ -613,25 +655,50 @@ fn default_benchmark_tasks() -> Vec<BenchmarkTaskSpec> {
         },
     ];
 
-    vec![BenchmarkTaskSpec {
-        name: "shortcut_vs_reliable_two_step".to_owned(),
-        request: RoutePlanRequest {
-            package_name: pkg.to_owned(),
-            current_screen_id: "home".to_owned(),
-            destination_screen_id: "checkout".to_owned(),
-            app_version: Some("1.0.0".to_owned()),
-            android_version: Some("14".to_owned()),
-            device_id: Some("bench-dev".to_owned()),
-            allow_dangerous_actions: false,
-            allow_relaunch: false,
-            app_entry_screen_id: None,
-            relaunch_startup_ms: None,
-            max_alternatives: Some(2),
-            candidate_limit: None,
-            now: Some(now),
+    vec![
+        BenchmarkTaskSpec {
+            name: "shortcut_vs_reliable_two_step_redmi".to_owned(),
+            request: RoutePlanRequest {
+                package_name: pkg.to_owned(),
+                current_screen_id: "home".to_owned(),
+                destination_screen_id: "checkout".to_owned(),
+                app_version: Some("1.0.0".to_owned()),
+                android_version: Some("14".to_owned()),
+                device_id: Some("redmi-dev".to_owned()),
+                allow_dangerous_actions: false,
+                allow_relaunch: false,
+                app_entry_screen_id: None,
+                relaunch_startup_ms: None,
+                max_alternatives: Some(2),
+                candidate_limit: None,
+                now: Some(now),
+            },
+            transitions: transitions.clone(),
+            observations: Vec::new(),
+            trials: 200,
+            device_profile: Some("redmi".to_owned()),
         },
-        transitions,
-        observations: Vec::new(),
-        trials: 200,
-    }]
+        BenchmarkTaskSpec {
+            name: "shortcut_vs_reliable_two_step_emulator".to_owned(),
+            request: RoutePlanRequest {
+                package_name: pkg.to_owned(),
+                current_screen_id: "home".to_owned(),
+                destination_screen_id: "checkout".to_owned(),
+                app_version: Some("1.0.0".to_owned()),
+                android_version: Some("14".to_owned()),
+                device_id: Some("emulator-5554".to_owned()),
+                allow_dangerous_actions: false,
+                allow_relaunch: false,
+                app_entry_screen_id: None,
+                relaunch_startup_ms: None,
+                max_alternatives: Some(2),
+                candidate_limit: None,
+                now: Some(now),
+            },
+            transitions,
+            observations: Vec::new(),
+            trials: 200,
+            device_profile: Some("emulator".to_owned()),
+        },
+    ]
 }

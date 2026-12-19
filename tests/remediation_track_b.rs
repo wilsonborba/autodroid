@@ -15,8 +15,8 @@ use autodroid::core::logs::{LogHub, Redactor};
 use autodroid::core::settings::{ServiceKind, Settings};
 use autodroid::dal::local::adb::{
     AdbAction, AdbActionOutput, AdbAuthState, AdbClient, AdbConnectResult, AdbError, AdbPairResult,
-    AdbTransportKind, DeviceIdentityProbe, DiscoveredAdbDevice, WifiConnectRequest,
-    WifiPairRequest, normalize_mac_address, parse_mdns_connect_port,
+    AdbTransportKind, DeviceIdentityProbe, DiscoveredAdbDevice, ForegroundAppComponent,
+    WifiConnectRequest, WifiPairRequest, normalize_mac_address, parse_mdns_connect_port,
 };
 use autodroid::dal::local::emulator::{
     AvdInfo, EmulatorError, EmulatorManager, EmulatorStartResult, EmulatorStopResult, HostCapacity,
@@ -151,6 +151,13 @@ impl AdbClient for MockAdb {
                 ..Default::default()
             })
         })
+    }
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        _endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>> {
+        Box::pin(async move { Ok(None) })
     }
 }
 

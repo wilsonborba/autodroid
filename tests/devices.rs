@@ -183,6 +183,18 @@ impl AdbClient for MockAdbClient {
             Ok(out)
         })
     }
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        _endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(String, Option<String>)>, AdbError>> {
+        Box::pin(async move {
+            Ok(Some((
+                "com.asodya.demo".to_owned(),
+                Some(".MainActivity".to_owned()),
+            )))
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -1337,7 +1349,22 @@ async fn overlapping_groups_crud_associations_wifi_actions_and_ios_stub() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(act_body["data"]["output"]["success"], true);
     }
-    assert_eq!(app.adb.executed_actions().len(), 15);
+    let actions = app.adb.executed_actions();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|(_, name)| name != "dump_hierarchy")
+            .count(),
+        14
+    );
+    assert!(
+        actions
+            .iter()
+            .filter(|(_, name)| name == "dump_hierarchy")
+            .count()
+            >= 1,
+        "explicit and automatic dump_hierarchy calls recorded"
+    );
 
     // Experimental iOS adapter status reports honest boundary
     let (status, ios_body) = send_json(&app.router, Method::GET, "/ios/status", None).await;
