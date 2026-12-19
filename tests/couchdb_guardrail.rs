@@ -456,7 +456,7 @@ async fn cloud_heartbeat_enforces_guardrail_and_rejects_invalid_observations() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/me/engines/enroll")
+                .uri("/engines/enroll")
                 .header("content-type", "application/json")
                 .header("x-uuid", "owner-guard-1")
                 .body(Body::from(

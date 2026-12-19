@@ -24,202 +24,199 @@ use crate::presentation::api::{AppState, base_routes, fallback_not_found};
 
 pub fn router(state: AppState) -> Router {
     base_routes()
-        .route("/me/engines/enroll", post(enroll_engine_handler))
-        .route("/me/engines", get(list_engines_handler))
+        .route("/engines/enroll", post(enroll_engine_handler))
+        .route("/engines", get(list_engines_handler))
         .route(
-            "/me/engines/{engine_id}",
+            "/engines/{engine_id}",
             get(get_engine_handler).delete(delete_engine_handler),
         )
         .route(
-            "/me/engines/{engine_id}/disconnect",
-            post(owner_disconnect_engine_handler),
+            "/engines/{engine_id}/disconnect",
+            post(disconnect_engine_handler),
         )
-        .route("/me/engines/{engine_id}/stats", get(engine_stats_handler))
+        .route("/engines/{engine_id}/stats", get(engine_stats_handler))
         .route(
-            "/me/engines/{engine_id}/devices",
+            "/engines/{engine_id}/devices",
             get(list_engine_devices_handler),
         )
         .route(
-            "/me/engines/{engine_id}/devices/discover",
+            "/engines/{engine_id}/devices/discover",
             post(discover_devices_handler),
         )
         .route(
-            "/me/engines/{engine_id}/devices/pair-wifi",
+            "/engines/{engine_id}/devices/pair-wifi",
             post(pair_wifi_handler),
         )
         .route(
-            "/me/engines/{engine_id}/devices/connect-wifi",
+            "/engines/{engine_id}/devices/connect-wifi",
             post(connect_wifi_handler),
         )
         .route(
-            "/me/engines/{engine_id}/devices/{device_id}/confirm-identity",
+            "/engines/{engine_id}/devices/{device_id}/confirm-identity",
             post(confirm_device_identity_handler),
         )
         .route(
-            "/me/engines/{engine_id}/devices/{device_id}/actions",
+            "/engines/{engine_id}/devices/{device_id}/actions",
             post(device_action_handler),
         )
         .route(
-            "/me/engines/{engine_id}/emulators",
+            "/engines/{engine_id}/emulators",
             get(list_emulators_handler),
         )
         .route(
-            "/me/engines/{engine_id}/emulators/{avd}/start",
+            "/engines/{engine_id}/emulators/{avd}/start",
             post(start_emulator_handler),
         )
         .route(
-            "/me/engines/{engine_id}/emulators/{avd}/stop",
+            "/engines/{engine_id}/emulators/{avd}/stop",
             post(stop_emulator_handler),
         )
         .route(
-            "/me/engines/{engine_id}/host/capacity",
+            "/engines/{engine_id}/host/capacity",
             get(host_capacity_handler),
         )
         .route(
-            "/me/engines/{engine_id}/flows",
+            "/engines/{engine_id}/flows",
             get(list_flows_handler).post(create_flow_handler),
         )
         .route(
-            "/me/engines/{engine_id}/flows/{flow_id}",
+            "/engines/{engine_id}/flows/{flow_id}",
             get(get_flow_handler)
                 .patch(update_flow_handler)
                 .delete(delete_flow_handler),
         )
         .route(
-            "/me/engines/{engine_id}/flows/{flow_id}/execute",
+            "/engines/{engine_id}/flows/{flow_id}/execute",
             post(execute_flow_handler),
         )
         .route(
-            "/me/engines/{engine_id}/flows/compose/plan",
+            "/engines/{engine_id}/flows/compose/plan",
             post(compose_plan_handler),
         )
         .route(
-            "/me/engines/{engine_id}/flows/execute",
+            "/engines/{engine_id}/flows/execute",
             post(compose_execute_handler),
         )
         .route(
-            "/me/engines/{engine_id}/steps",
+            "/engines/{engine_id}/steps",
             get(list_steps_handler).post(create_step_handler),
         )
         .route(
-            "/me/engines/{engine_id}/steps/{step_id}",
+            "/engines/{engine_id}/steps/{step_id}",
             axum::routing::delete(delete_step_handler),
         )
+        .route("/engines/{engine_id}/routes/plan", post(plan_route_handler))
         .route(
-            "/me/engines/{engine_id}/routes/plan",
-            post(plan_route_handler),
-        )
-        .route(
-            "/me/engines/{engine_id}/routes/navigate",
+            "/engines/{engine_id}/routes/navigate",
             post(navigate_route_handler),
         )
         .route(
-            "/me/engines/{engine_id}/routes/benchmark",
+            "/engines/{engine_id}/routes/benchmark",
             post(benchmark_routes_handler),
         )
-        .route("/me/engines/{engine_id}/screens", get(list_screens_handler))
+        .route("/engines/{engine_id}/screens", get(list_screens_handler))
         .route(
-            "/me/engines/{engine_id}/transitions",
+            "/engines/{engine_id}/transitions",
             get(list_transitions_handler),
         )
         .route(
-            "/me/engines/{engine_id}/observations",
+            "/engines/{engine_id}/observations",
             get(list_observations_handler),
         )
         .route(
-            "/me/engines/{engine_id}/allocation-policy",
+            "/engines/{engine_id}/allocation-policy",
             put(update_allocation_policy_handler),
         )
         .route(
-            "/me/engines/{engine_id}/device-groups",
+            "/engines/{engine_id}/device-groups",
             get(list_device_groups_handler).post(create_device_group_handler),
         )
         .route(
-            "/me/engines/{engine_id}/device-groups/{group_id}",
+            "/engines/{engine_id}/device-groups/{group_id}",
             patch(update_device_group_handler).delete(delete_device_group_handler),
         )
         .route(
-            "/me/engines/{engine_id}/device-groups/{group_id}/members/{device_id}",
+            "/engines/{engine_id}/device-groups/{group_id}/members/{device_id}",
             post(add_device_group_member_handler).delete(remove_device_group_member_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs",
+            "/engines/{engine_id}/runs",
             get(list_engine_runs_handler).post(create_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}",
+            "/engines/{engine_id}/runs/{run_id}",
             get(get_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/progress",
+            "/engines/{engine_id}/runs/{run_id}/progress",
             get(get_engine_run_progress_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/steps",
+            "/engines/{engine_id}/runs/{run_id}/steps",
             get(get_engine_run_steps_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/events",
+            "/engines/{engine_id}/runs/{run_id}/events",
             get(get_engine_run_events_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/priority",
+            "/engines/{engine_id}/runs/{run_id}/priority",
             patch(reprioritize_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/sign-in",
+            "/engines/{engine_id}/runs/{run_id}/sign-in",
             post(sign_in_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/pause",
+            "/engines/{engine_id}/runs/{run_id}/pause",
             post(pause_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/resume",
+            "/engines/{engine_id}/runs/{run_id}/resume",
             post(resume_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/cancel",
+            "/engines/{engine_id}/runs/{run_id}/cancel",
             post(cancel_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/force-stop",
+            "/engines/{engine_id}/runs/{run_id}/force-stop",
             post(force_stop_engine_run_handler),
         )
         .route(
-            "/me/engines/{engine_id}/queue/stop",
+            "/engines/{engine_id}/queue/stop",
             post(stop_engine_queue_handler),
         )
         .route(
-            "/me/engines/{engine_id}/queue/resume",
+            "/engines/{engine_id}/queue/resume",
             post(resume_engine_queue_handler),
         )
         .route(
-            "/me/engines/{engine_id}/queue/settings",
+            "/engines/{engine_id}/queue/settings",
             patch(update_queue_settings_handler),
         )
         .route(
-            "/me/engines/{engine_id}/decisions",
+            "/engines/{engine_id}/decisions",
             get(list_engine_decisions_handler),
         )
         .route(
-            "/me/engines/{engine_id}/runs/{run_id}/decisions/{decision_id}/answer",
+            "/engines/{engine_id}/runs/{run_id}/decisions/{decision_id}/answer",
             post(answer_decision_handler),
         )
         .route(
-            "/me/engines/{engine_id}/input-sets",
+            "/engines/{engine_id}/input-sets",
             get(list_input_sets_handler).post(create_input_set_handler),
         )
         .route(
-            "/me/engines/{engine_id}/input-sets/{input_set_id}",
+            "/engines/{engine_id}/input-sets/{input_set_id}",
             patch(update_input_set_handler).delete(delete_input_set_handler),
         )
         .route(
-            "/me/engines/{engine_id}/feedback",
+            "/engines/{engine_id}/feedback",
             post(submit_feedback_handler),
         )
         .route(
-            "/me/engines/{engine_id}/commands/{command_id}",
+            "/engines/{engine_id}/commands/{command_id}",
             get(get_engine_command_handler),
         )
         .route(
@@ -229,10 +226,6 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/engines/{engine_id}/commands/{command_id}/result",
             post(engine_command_result_handler),
-        )
-        .route(
-            "/engines/{engine_id}/disconnect",
-            post(engine_disconnect_handler),
         )
         .fallback(fallback_not_found)
         .with_state(state)
@@ -371,22 +364,6 @@ async fn delete_engine_handler(
     Ok(ApiResponse::ok(
         "engine_deleted",
         "AutoDroid engine revoked and deleted.",
-        data,
-    ))
-}
-
-async fn owner_disconnect_engine_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(engine_id): Path<String>,
-) -> Result<ApiResponse<CloudEngineView>, ApiError> {
-    let user_uuid_id = require_user_uuid(&headers)?;
-    let data = cloud_service(&state)
-        .disconnect_engine_by_owner(&user_uuid_id, &engine_id)
-        .await?;
-    Ok(ApiResponse::ok(
-        "engine_disconnected",
-        "AutoDroid engine disconnected; local re-enrollment is required to resume cloud management.",
         data,
     ))
 }
@@ -794,21 +771,33 @@ async fn engine_command_result_handler(
     ))
 }
 
-async fn engine_disconnect_handler(
+async fn disconnect_engine_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(engine_id): Path<String>,
     OptionalCloudJson(req): OptionalCloudJson<EngineDisconnectRequest>,
 ) -> Result<ApiResponse<CloudEngineView>, ApiError> {
-    let token = require_bearer_token(&headers)?;
-    let data = cloud_service(&state)
-        .disconnect_engine_by_engine(&engine_id, &token, req.unwrap_or_default())
-        .await?;
-    Ok(ApiResponse::ok(
-        "engine_disconnected",
-        "Engine disconnect recorded.",
-        data,
-    ))
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        let token = require_bearer_token(&headers)?;
+        let data = cloud_service(&state)
+            .disconnect_engine_by_engine(&engine_id, &token, req.unwrap_or_default())
+            .await?;
+        Ok(ApiResponse::ok(
+            "engine_disconnected",
+            "Engine disconnect recorded.",
+            data,
+        ))
+    } else {
+        let user_uuid_id = require_user_uuid(&headers)?;
+        let data = cloud_service(&state)
+            .disconnect_engine_by_owner(&user_uuid_id, &engine_id)
+            .await?;
+        Ok(ApiResponse::ok(
+            "engine_disconnected",
+            "AutoDroid engine disconnected; local re-enrollment is required to resume cloud management.",
+            data,
+        ))
+    }
 }
 
 fn merge_object_field(mut payload: Value, key: &str, value: String) -> Result<Value, ApiError> {
