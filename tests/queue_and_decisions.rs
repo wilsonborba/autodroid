@@ -1127,6 +1127,56 @@ async fn orphan_recovery_respects_unknown_outcome_and_auto_continue_flag() {
 }
 
 #[tokio::test]
+async fn recover_orphans_catches_stale_running_row_with_null_heartbeat() {
+    let (_temp, db, queue, _app) = setup_test_env().await;
+    seed_device(&db, "dev-null-hb").await;
+
+    let stale_ts = (Utc::now() - ChronoDuration::seconds(300)).to_rfc3339();
+    let fresh_ts = Utc::now().to_rfc3339();
+    let pool = db.as_sqlite().unwrap();
+
+    // Simulate an aborted direct execute_flow / routes/navigate row with heartbeat_at = NULL.
+    sqlx::query(
+        "INSERT INTO runs (id, device_id, status, trigger_source, input_payload_json, started_at, heartbeat_at, created_at, updated_at) \
+         VALUES ('run-stale-null-hb', 'dev-null-hb', 'running', 'api', '{}', ?, NULL, ?, ?)",
+    )
+    .bind(&stale_ts)
+    .bind(&stale_ts)
+    .bind(&stale_ts)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // A fresh running row with heartbeat_at = NULL must NOT be recovered yet.
+    sqlx::query(
+        "INSERT INTO runs (id, device_id, status, trigger_source, input_payload_json, started_at, heartbeat_at, created_at, updated_at) \
+         VALUES ('run-fresh-null-hb', 'dev-null-hb', 'running', 'api', '{}', ?, NULL, ?, ?)",
+    )
+    .bind(&fresh_ts)
+    .bind(&fresh_ts)
+    .bind(&fresh_ts)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let recovered = queue
+        .recover_orphans(Utc::now() - ChronoDuration::seconds(60))
+        .await
+        .unwrap();
+    assert_eq!(recovered, vec!["run-stale-null-hb".to_owned()]);
+    assert_eq!(
+        queue.get_run("run-stale-null-hb").await.unwrap().status,
+        RunStatus::Disconnected
+    );
+    assert_eq!(
+        queue.get_run("run-fresh-null-hb").await.unwrap().status,
+        RunStatus::Running
+    );
+
+    db.close().await;
+}
+
+#[tokio::test]
 async fn pre_device_input_validation_input_sets_http_routes_and_redacted_feedback() {
     let (_temp, db, queue, app) = setup_test_env().await;
     seed_flow_with_inputs(

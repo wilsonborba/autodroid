@@ -6,16 +6,18 @@ use sqlx::{PgPool, Row, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::core::logs::Redactor;
+use crate::core::logs::{self, Redactor};
 use crate::core::response::ApiError;
+use crate::core::settings::Settings;
 use crate::core::utils::{now_utc_rfc3339, sha256_hex};
 use crate::dal::DbPool;
 use crate::dal::remote::{CloudClient, CloudClientError, normalize_cloud_base_url};
 use crate::domain::models::{
-    AllocationPolicyUpdateResponse, AnswerDecisionRequest, CloudCommandView, CloudDecisionReport,
-    CloudDeviceGroupReport, CloudDeviceReport, CloudEngineDecisionView, CloudEngineDeviceView,
-    CloudEngineGroupView, CloudEngineRunView, CloudEngineStatsView, CloudEngineView,
-    CloudHeartbeatRequest, CloudRunReport, CloudStatsReport, CommandResultRequest,
+    AllocationPolicyUpdateResponse, AnswerDecisionRequest, CloudCommandAcceptedResponse,
+    CloudCommandView, CloudDecisionReport, CloudDeviceGroupReport, CloudDeviceReport,
+    CloudEngineDecisionView, CloudEngineDeviceView, CloudEngineGroupView, CloudEngineRunView,
+    CloudEngineStatsView, CloudEngineView, CloudHeartbeatRequest, CloudPauseRunRequest,
+    CloudResumeRunRequest, CloudRunReport, CloudStatsReport, CommandResultRequest,
     CreateDeviceGroupRequest, CreateRunRequest, DEFAULT_CLOUD_BASE_URL, DecisionAnsweredResponse,
     DeleteEngineResponse, DeviceGroupDeleteResponse, DeviceGroupMutationResponse,
     EngineDisconnectRequest, EnrollEngineRequest, EnrollEngineResponse, HeartbeatResponseData,
@@ -330,7 +332,18 @@ impl CloudService {
             Some(ref raw) => validate_non_empty(raw, "name")?,
             None => existing.name.clone(),
         };
-        let description = req.description.or(existing.description);
+        let description: Option<String> = match req.description {
+            None => existing.description,
+            Some(None) => None,
+            Some(Some(val)) => {
+                let trimmed = val.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+        };
         let is_active = req.is_active.unwrap_or(existing.is_active);
         let now = now_utc_rfc3339();
 
@@ -534,9 +547,16 @@ impl CloudService {
         let now = now_utc_rfc3339();
         let input_payload = req.input_payload.unwrap_or_else(|| json!({}));
         let summary = json!({
+            "input_set_id": req.input_set_id,
             "device_group_id": req.device_group_id,
+            "target_device_ids": req.target_device_ids,
+            "target_group_ids": req.target_group_ids,
+            "allocation_mode": req.allocation_mode,
             "priority": req.priority.unwrap_or(100),
             "input_payload": input_payload,
+            "auto_continue_after_disconnect": req.auto_continue_after_disconnect,
+            "account_check": req.account_check,
+            "decision_wait_seconds": req.decision_wait_seconds,
             "current_state": "queued",
         });
 
@@ -547,6 +567,9 @@ impl CloudService {
             status: "queued".to_owned(),
             progress_percent: 0,
             summary: summary.clone(),
+            progress: None,
+            steps: None,
+            events: None,
             started_at: None,
             finished_at: None,
         };
@@ -562,10 +585,17 @@ impl CloudService {
         let cmd_payload = json!({
             "run_id": run.run_id,
             "flow_id": req.flow_id,
+            "input_set_id": req.input_set_id,
             "device_id": req.device_id,
             "device_group_id": req.device_group_id,
+            "target_device_ids": req.target_device_ids,
+            "target_group_ids": req.target_group_ids,
+            "allocation_mode": req.allocation_mode,
             "priority": req.priority.unwrap_or(100),
             "input_payload": input_payload,
+            "auto_continue_after_disconnect": req.auto_continue_after_disconnect,
+            "account_check": req.account_check,
+            "decision_wait_seconds": req.decision_wait_seconds,
         });
         let command = db::enqueue_command(
             &self.db,
@@ -602,6 +632,64 @@ impl CloudService {
         run_id: &str,
         command_type: &str,
     ) -> Result<RunControlResponse, CloudServiceError> {
+        self.control_engine_run_with_payload(
+            user_uuid_id,
+            engine_id,
+            run_id,
+            command_type,
+            json!({}),
+        )
+        .await
+    }
+
+    pub async fn pause_engine_run(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+        req: CloudPauseRunRequest,
+    ) -> Result<RunControlResponse, CloudServiceError> {
+        self.control_engine_run_with_payload(
+            user_uuid_id,
+            engine_id,
+            run_id,
+            "pause_run",
+            json!({ "reason": req.reason }),
+        )
+        .await
+    }
+
+    pub async fn resume_engine_run(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+        req: CloudResumeRunRequest,
+    ) -> Result<RunControlResponse, CloudServiceError> {
+        self.control_engine_run_with_payload(
+            user_uuid_id,
+            engine_id,
+            run_id,
+            "resume_run",
+            json!({
+                "observed_screen": req.observed_screen,
+                "observed_account_id": req.observed_account_id,
+                "observed_handle": req.observed_handle,
+                "acknowledge_unknown_outcome": req.acknowledge_unknown_outcome,
+                "target_gone": req.target_gone,
+            }),
+        )
+        .await
+    }
+
+    async fn control_engine_run_with_payload(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+        command_type: &str,
+        extra_payload: Value,
+    ) -> Result<RunControlResponse, CloudServiceError> {
         let record = self
             .load_connected_owned_engine(user_uuid_id, engine_id)
             .await?;
@@ -615,13 +703,14 @@ impl CloudService {
             });
         }
         let now = now_utc_rfc3339();
-        let payload = json!({ "run_id": run_id });
+        let mut payload = extra_payload.as_object().cloned().unwrap_or_default();
+        payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
         let command = db::enqueue_command(
             &self.db,
             &record.view.id,
             &record.view.user_uuid_id,
             command_type,
-            &payload,
+            &Value::Object(payload),
             &now,
         )
         .await?;
@@ -734,6 +823,9 @@ impl CloudService {
             "decision_id": decision_id,
             "selected_option": selected_option,
             "resolution_payload": req.resolution_payload,
+            "answer_note": req.answer_note,
+            "observed_screen": req.observed_screen,
+            "target_gone": req.target_gone,
         });
         let command = db::enqueue_command(
             &self.db,
@@ -746,6 +838,188 @@ impl CloudService {
         .await?;
 
         Ok(DecisionAnsweredResponse { decision, command })
+    }
+
+    pub async fn enqueue_engine_command(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        command_type: &str,
+        payload: Value,
+    ) -> Result<CloudCommandAcceptedResponse, CloudServiceError> {
+        let record = self
+            .load_connected_owned_engine(user_uuid_id, engine_id)
+            .await?;
+        let now = now_utc_rfc3339();
+        let command = db::enqueue_command(
+            &self.db,
+            &record.view.id,
+            &record.view.user_uuid_id,
+            command_type,
+            &normalize_json_object(payload),
+            &now,
+        )
+        .await?;
+        Ok(CloudCommandAcceptedResponse {
+            engine_id: record.view.id,
+            command,
+        })
+    }
+
+    pub async fn enqueue_run_command(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+        command_type: &str,
+        extra_payload: Value,
+    ) -> Result<CloudCommandAcceptedResponse, CloudServiceError> {
+        let record = self
+            .load_connected_owned_engine(user_uuid_id, engine_id)
+            .await?;
+        let exists = db::fetch_engine_run(&self.db, &record.view.id, run_id)
+            .await?
+            .is_some();
+        if !exists {
+            return Err(CloudServiceError::NotFound {
+                code: "run_not_found",
+                text: format!("Run '{run_id}' was not found on engine '{engine_id}'."),
+            });
+        }
+        let now = now_utc_rfc3339();
+        let mut payload = extra_payload.as_object().cloned().unwrap_or_default();
+        payload.insert("run_id".to_owned(), Value::String(run_id.to_owned()));
+        let command = db::enqueue_command(
+            &self.db,
+            &record.view.id,
+            &record.view.user_uuid_id,
+            command_type,
+            &Value::Object(payload),
+            &now,
+        )
+        .await?;
+        Ok(CloudCommandAcceptedResponse {
+            engine_id: record.view.id,
+            command,
+        })
+    }
+
+    pub async fn get_engine_command(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        command_id: &str,
+    ) -> Result<CloudCommandView, CloudServiceError> {
+        let record = self.load_owned_engine(user_uuid_id, engine_id).await?;
+        db::fetch_engine_command(&self.db, &record.view.id, command_id)
+            .await?
+            .ok_or_else(|| CloudServiceError::NotFound {
+                code: "command_not_found",
+                text: format!("Command '{command_id}' was not found for engine '{engine_id}'."),
+            })
+    }
+
+    pub async fn get_engine_catalog_value(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        key: &str,
+    ) -> Result<Value, CloudServiceError> {
+        let record = self.load_owned_engine(user_uuid_id, engine_id).await?;
+        let catalog = db::fetch_engine_catalog(&self.db, &record.view.id).await?;
+        Ok(catalog.get(key).cloned().unwrap_or(Value::Null))
+    }
+
+    pub async fn get_engine_catalog_list(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        key: &str,
+    ) -> Result<Vec<Value>, CloudServiceError> {
+        let value = self
+            .get_engine_catalog_value(user_uuid_id, engine_id, key)
+            .await?;
+        Ok(value.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn get_engine_flow(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        flow_id: &str,
+    ) -> Result<Value, CloudServiceError> {
+        let flows = self
+            .get_engine_catalog_list(user_uuid_id, engine_id, "flows")
+            .await?;
+        flows
+            .into_iter()
+            .find(|item| {
+                item.get("id").and_then(Value::as_str) == Some(flow_id)
+                    || item.get("slug").and_then(Value::as_str) == Some(flow_id)
+            })
+            .ok_or_else(|| CloudServiceError::NotFound {
+                code: "flow_not_found",
+                text: format!("Flow '{flow_id}' was not found on engine '{engine_id}'."),
+            })
+    }
+
+    pub async fn get_engine_run_progress(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+    ) -> Result<Value, CloudServiceError> {
+        let record = self.load_owned_engine(user_uuid_id, engine_id).await?;
+        let (run, progress, _, _) =
+            db::fetch_engine_run_projections(&self.db, &record.view.id, run_id)
+                .await?
+                .ok_or_else(|| CloudServiceError::NotFound {
+                    code: "run_not_found",
+                    text: format!("Run '{run_id}' was not found on engine '{engine_id}'."),
+                })?;
+        if progress.as_object().is_some_and(|obj| !obj.is_empty()) {
+            Ok(progress)
+        } else {
+            Ok(json!({
+                "run_id": run.run_id,
+                "device_id": run.device_id,
+                "status": run.status,
+                "progress_percent": run.progress_percent,
+                "summary": run.summary,
+            }))
+        }
+    }
+
+    pub async fn get_engine_run_steps(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+    ) -> Result<Vec<Value>, CloudServiceError> {
+        let record = self.load_owned_engine(user_uuid_id, engine_id).await?;
+        let (_, _, steps, _) = db::fetch_engine_run_projections(&self.db, &record.view.id, run_id)
+            .await?
+            .ok_or_else(|| CloudServiceError::NotFound {
+                code: "run_not_found",
+                text: format!("Run '{run_id}' was not found on engine '{engine_id}'."),
+            })?;
+        Ok(steps.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn get_engine_run_events(
+        &self,
+        user_uuid_id: &str,
+        engine_id: &str,
+        run_id: &str,
+    ) -> Result<Vec<Value>, CloudServiceError> {
+        let record = self.load_owned_engine(user_uuid_id, engine_id).await?;
+        let (_, _, _, events) = db::fetch_engine_run_projections(&self.db, &record.view.id, run_id)
+            .await?
+            .ok_or_else(|| CloudServiceError::NotFound {
+                code: "run_not_found",
+                text: format!("Run '{run_id}' was not found on engine '{engine_id}'."),
+            })?;
+        Ok(events.as_array().cloned().unwrap_or_default())
     }
 
     pub async fn ingest_heartbeat(
@@ -1130,6 +1404,7 @@ impl LocalCloudService {
                 &cloud_base_url,
                 resolved_user_uuid.as_deref(),
                 req.session_cookie.as_deref(),
+                req.csrf_token.as_deref(),
                 &enroll_req,
             )
             .await
@@ -1151,6 +1426,53 @@ impl LocalCloudService {
         .await?;
 
         Ok(row_to_status_view(row))
+    }
+
+    pub async fn try_startup_enroll(
+        &self,
+        client: &CloudClient,
+        settings: &Settings,
+    ) -> Result<bool, CloudServiceError> {
+        let Some(token) = settings
+            .cloud_enrollment_token()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+
+        if db::fetch_local_enrollment(&self.db).await?.is_some() {
+            return Ok(false);
+        }
+
+        let engine_id = std::env::var("AUTODROID_ENGINE_ID")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let engine_name = std::env::var("HOSTNAME")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "AutoDroid Engine".to_owned());
+
+        let req = LocalCloudEnrollRequest {
+            cloud_base_url: Some(settings.cloud_base_url.clone()),
+            engine_id: Some(engine_id),
+            engine_name: Some(engine_name),
+            engine_token: Some(token.to_owned()),
+            ..Default::default()
+        };
+        let status = self.enroll(client, req, None).await?;
+        logs::info(
+            "services.cloud",
+            &format!(
+                "Startup cloud enrollment configured for engine '{}' against '{}'",
+                status.engine_id.as_deref().unwrap_or("unknown"),
+                status.cloud_base_url
+            ),
+        );
+        Ok(true)
     }
 
     pub async fn disconnect(
@@ -1703,6 +2025,42 @@ mod db {
             }
             DbPool::Postgres(pool) => {
                 pg::enqueue_command(pool, engine_id, user_uuid_id, command_type, payload, now).await
+            }
+        }
+    }
+
+    pub(super) async fn fetch_engine_command(
+        db: &DbPool,
+        engine_id: &str,
+        command_id: &str,
+    ) -> Result<Option<CloudCommandView>, CloudServiceError> {
+        match db {
+            DbPool::Sqlite(pool) => sqlite::fetch_engine_command(pool, engine_id, command_id).await,
+            DbPool::Postgres(pool) => pg::fetch_engine_command(pool, engine_id, command_id).await,
+        }
+    }
+
+    pub(super) async fn fetch_engine_catalog(
+        db: &DbPool,
+        engine_id: &str,
+    ) -> Result<Value, CloudServiceError> {
+        match db {
+            DbPool::Sqlite(pool) => sqlite::fetch_engine_catalog(pool, engine_id).await,
+            DbPool::Postgres(pool) => pg::fetch_engine_catalog(pool, engine_id).await,
+        }
+    }
+
+    pub(super) async fn fetch_engine_run_projections(
+        db: &DbPool,
+        engine_id: &str,
+        run_id: &str,
+    ) -> Result<Option<(CloudEngineRunView, Value, Value, Value)>, CloudServiceError> {
+        match db {
+            DbPool::Sqlite(pool) => {
+                sqlite::fetch_engine_run_projections(pool, engine_id, run_id).await
+            }
+            DbPool::Postgres(pool) => {
+                pg::fetch_engine_run_projections(pool, engine_id, run_id).await
             }
         }
     }
@@ -2498,6 +2856,31 @@ mod sqlite {
         Ok(row.as_ref().map(map_run_row))
     }
 
+    pub(super) async fn fetch_engine_run_projections(
+        pool: &SqlitePool,
+        engine_id: &str,
+        run_id: &str,
+    ) -> Result<Option<(CloudEngineRunView, Value, Value, Value)>, CloudServiceError> {
+        let row = sqlx::query(
+            "SELECT id, engine_id, user_uuid_id, run_id, flow_id, device_id, status, progress_percent, summary_json, progress_json, steps_json, events_json, started_at, finished_at, updated_at
+             FROM cloud_engine_runs
+             WHERE engine_id = ? AND run_id = ?",
+        )
+        .bind(engine_id)
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.as_ref().map(|r| {
+            let progress_raw: String = r.get("progress_json");
+            let steps_raw: String = r.get("steps_json");
+            let events_raw: String = r.get("events_json");
+            let steps = serde_json::from_str(&steps_raw).unwrap_or_else(|_| json!([]));
+            let events = serde_json::from_str(&events_raw).unwrap_or_else(|_| json!([]));
+            (map_run_row(r), parse_json(&progress_raw), steps, events)
+        }))
+    }
+
     pub(super) async fn upsert_engine_run(
         pool: &SqlitePool,
         engine_id: &str,
@@ -2506,16 +2889,32 @@ mod sqlite {
         now: &str,
     ) -> Result<CloudEngineRunView, CloudServiceError> {
         let id = Uuid::new_v4().to_string();
+        let progress_json = run
+            .progress
+            .as_ref()
+            .map(|v| normalize_json_object(v.clone()).to_string());
+        let steps_json = run
+            .steps
+            .as_ref()
+            .map(|v| Value::Array(v.clone()).to_string());
+        let events_json = run
+            .events
+            .as_ref()
+            .map(|v| Value::Array(v.clone()).to_string());
+
         sqlx::query(
             "INSERT INTO cloud_engine_runs (
-                id, engine_id, user_uuid_id, run_id, flow_id, device_id, status, progress_percent, summary_json, started_at, finished_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, engine_id, user_uuid_id, run_id, flow_id, device_id, status, progress_percent, summary_json, progress_json, steps_json, events_json, started_at, finished_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, '{}'), COALESCE(?, '[]'), COALESCE(?, '[]'), ?, ?, ?)
              ON CONFLICT(engine_id, run_id) DO UPDATE SET
                 flow_id = COALESCE(excluded.flow_id, cloud_engine_runs.flow_id),
                 device_id = COALESCE(excluded.device_id, cloud_engine_runs.device_id),
                 status = excluded.status,
                 progress_percent = excluded.progress_percent,
                 summary_json = excluded.summary_json,
+                progress_json = COALESCE(?, cloud_engine_runs.progress_json),
+                steps_json = COALESCE(?, cloud_engine_runs.steps_json),
+                events_json = COALESCE(?, cloud_engine_runs.events_json),
                 started_at = COALESCE(excluded.started_at, cloud_engine_runs.started_at),
                 finished_at = COALESCE(excluded.finished_at, cloud_engine_runs.finished_at),
                 updated_at = excluded.updated_at",
@@ -2529,9 +2928,15 @@ mod sqlite {
         .bind(&run.status)
         .bind(run.progress_percent)
         .bind(normalize_json_object(run.summary.clone()).to_string())
+        .bind(&progress_json)
+        .bind(&steps_json)
+        .bind(&events_json)
         .bind(&run.started_at)
         .bind(&run.finished_at)
         .bind(now)
+        .bind(&progress_json)
+        .bind(&steps_json)
+        .bind(&events_json)
         .execute(pool)
         .await
         .map_err(db_err)?;
@@ -2614,9 +3019,24 @@ mod sqlite {
                 decision_type = excluded.decision_type,
                 prompt = excluded.prompt,
                 options_json = excluded.options_json,
-                status = excluded.status,
-                selected_option = COALESCE(excluded.selected_option, cloud_engine_decisions.selected_option),
-                resolved_at = COALESCE(excluded.resolved_at, cloud_engine_decisions.resolved_at),
+                status = CASE
+                    WHEN cloud_engine_decisions.status IN ('answered', 'resolved', 'timed_out')
+                         AND excluded.status = 'pending'
+                    THEN cloud_engine_decisions.status
+                    ELSE excluded.status
+                END,
+                selected_option = CASE
+                    WHEN cloud_engine_decisions.status IN ('answered', 'resolved', 'timed_out')
+                         AND excluded.status = 'pending'
+                    THEN cloud_engine_decisions.selected_option
+                    ELSE COALESCE(excluded.selected_option, cloud_engine_decisions.selected_option)
+                END,
+                resolved_at = CASE
+                    WHEN cloud_engine_decisions.status IN ('answered', 'resolved', 'timed_out')
+                         AND excluded.status = 'pending'
+                    THEN cloud_engine_decisions.resolved_at
+                    ELSE COALESCE(excluded.resolved_at, cloud_engine_decisions.resolved_at)
+                END,
                 updated_at = excluded.updated_at",
         )
         .bind(id)
@@ -2789,12 +3209,75 @@ mod sqlite {
         Ok(row.as_ref().map(map_command_row))
     }
 
+    pub(super) async fn fetch_engine_command(
+        pool: &SqlitePool,
+        engine_id: &str,
+        command_id: &str,
+    ) -> Result<Option<CloudCommandView>, CloudServiceError> {
+        let row = sqlx::query(
+            "SELECT id, engine_id, user_uuid_id, command_type, payload_json, status, result_json, error_code, error_message, dispatched_at, completed_at, created_at, updated_at
+             FROM cloud_commands WHERE engine_id = ? AND id = ?",
+        )
+        .bind(engine_id)
+        .bind(command_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.as_ref().map(map_command_row))
+    }
+
+    pub(super) async fn fetch_engine_catalog(
+        pool: &SqlitePool,
+        engine_id: &str,
+    ) -> Result<Value, CloudServiceError> {
+        let raw: Option<String> =
+            sqlx::query_scalar("SELECT catalog_json FROM cloud_engines WHERE id = ?")
+                .bind(engine_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+        Ok(raw.as_deref().map(parse_json).unwrap_or_else(|| json!({})))
+    }
+
     pub(super) async fn apply_heartbeat_engine_update(
         pool: &SqlitePool,
         engine_id: &str,
         req: &CloudHeartbeatRequest,
         now: &str,
     ) -> Result<(), CloudServiceError> {
+        let pending_types: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT command_type FROM cloud_commands
+             WHERE engine_id = ? AND status IN ('queued', 'dispatched')",
+        )
+        .bind(engine_id)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+
+        let has_pending_policy = pending_types
+            .iter()
+            .any(|t| t == "update_allocation_policy");
+        let has_pending_queue = pending_types
+            .iter()
+            .any(|t| t == "stop_queue" || t == "resume_queue");
+
+        let policy_val = if has_pending_policy {
+            None
+        } else {
+            req.allocation_policy
+                .as_ref()
+                .map(|v| normalize_json_object(v.clone()).to_string())
+        };
+        let queue_val = if has_pending_queue {
+            None
+        } else {
+            req.queue_paused.map(|b| if b { 1i64 } else { 0i64 })
+        };
+        let catalog_val = req
+            .catalog
+            .as_ref()
+            .and_then(|c| serde_json::to_string(c).ok());
+
         sqlx::query(
             "UPDATE cloud_engines
              SET status = 'online',
@@ -2803,6 +3286,7 @@ mod sqlite {
                  capabilities_json = COALESCE(?, capabilities_json),
                  allocation_policy_json = COALESCE(?, allocation_policy_json),
                  queue_paused = COALESCE(?, queue_paused),
+                 catalog_json = COALESCE(?, catalog_json),
                  last_heartbeat_at = ?,
                  last_error_code = NULL,
                  last_error_text = NULL,
@@ -2816,12 +3300,9 @@ mod sqlite {
                 .as_ref()
                 .map(|v| normalize_json_object(v.clone()).to_string()),
         )
-        .bind(
-            req.allocation_policy
-                .as_ref()
-                .map(|v| normalize_json_object(v.clone()).to_string()),
-        )
-        .bind(req.queue_paused.map(|b| if b { 1i64 } else { 0i64 }))
+        .bind(policy_val)
+        .bind(queue_val)
+        .bind(catalog_val)
         .bind(now)
         .bind(now)
         .bind(engine_id)
@@ -2903,6 +3384,32 @@ mod sqlite {
         now: &str,
     ) -> Result<(), CloudServiceError> {
         let mut tx = pool.begin().await.map_err(db_err)?;
+        let pending_payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT payload_json FROM cloud_commands
+             WHERE engine_id = ?
+               AND status IN ('queued', 'dispatched')
+               AND command_type IN (
+                   'create_device_group',
+                   'update_device_group',
+                   'delete_device_group',
+                   'add_device_group_member',
+                   'remove_device_group_member'
+               )",
+        )
+        .bind(engine_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let mut protected_group_ids = HashSet::new();
+        for raw in pending_payloads {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(gid) = val.get("group_id").and_then(Value::as_str)
+            {
+                protected_group_ids.insert(gid.to_owned());
+            }
+        }
+
         let current_ids: HashSet<&str> = groups.iter().map(|g| g.group_id.as_str()).collect();
         let existing_ids: Vec<String> =
             sqlx::query_scalar("SELECT group_id FROM cloud_engine_groups WHERE engine_id = ?")
@@ -2912,7 +3419,7 @@ mod sqlite {
                 .map_err(db_err)?;
 
         for old_id in existing_ids {
-            if !current_ids.contains(old_id.as_str()) {
+            if !current_ids.contains(old_id.as_str()) && !protected_group_ids.contains(&old_id) {
                 sqlx::query("DELETE FROM cloud_engine_groups WHERE engine_id = ? AND group_id = ?")
                     .bind(engine_id)
                     .bind(&old_id)
@@ -2923,6 +3430,9 @@ mod sqlite {
         }
 
         for g in groups {
+            if protected_group_ids.contains(&g.group_id) {
+                continue;
+            }
             let id = Uuid::new_v4().to_string();
             let members_json =
                 serde_json::to_string(&g.member_device_ids).unwrap_or_else(|_| "[]".to_owned());
@@ -3715,6 +4225,29 @@ mod pg {
         Ok(row.as_ref().map(map_run_row))
     }
 
+    pub(super) async fn fetch_engine_run_projections(
+        pool: &PgPool,
+        engine_id: &str,
+        run_id: &str,
+    ) -> Result<Option<(CloudEngineRunView, Value, Value, Value)>, CloudServiceError> {
+        let row = sqlx::query(
+            "SELECT id, engine_id, user_uuid_id, run_id, flow_id, device_id, status, progress_percent, summary_json, progress_json, steps_json, events_json, started_at, finished_at, updated_at
+             FROM cloud_engine_runs
+             WHERE engine_id = $1 AND run_id = $2",
+        )
+        .bind(engine_id)
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.as_ref().map(|r| {
+            let progress: Value = r.get("progress_json");
+            let steps: Value = r.get("steps_json");
+            let events: Value = r.get("events_json");
+            (map_run_row(r), progress, steps, events)
+        }))
+    }
+
     pub(super) async fn upsert_engine_run(
         pool: &PgPool,
         engine_id: &str,
@@ -3726,16 +4259,25 @@ mod pg {
         let ts = parse_pg_ts(now)?;
         let started_ts = parse_opt_pg_ts(run.started_at.as_deref())?;
         let finished_ts = parse_opt_pg_ts(run.finished_at.as_deref())?;
+        let progress_json = run
+            .progress
+            .as_ref()
+            .map(|v| normalize_json_object(v.clone()));
+        let steps_json = run.steps.as_ref().map(|v| Value::Array(v.clone()));
+        let events_json = run.events.as_ref().map(|v| Value::Array(v.clone()));
         sqlx::query(
             "INSERT INTO cloud_engine_runs (
-                id, engine_id, user_uuid_id, run_id, flow_id, device_id, status, progress_percent, summary_json, started_at, finished_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                id, engine_id, user_uuid_id, run_id, flow_id, device_id, status, progress_percent, summary_json, progress_json, steps_json, events_json, started_at, finished_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, '{}'::jsonb), COALESCE($11, '[]'::jsonb), COALESCE($12, '[]'::jsonb), $13, $14, $15)
              ON CONFLICT(engine_id, run_id) DO UPDATE SET
                 flow_id = COALESCE(excluded.flow_id, cloud_engine_runs.flow_id),
                 device_id = COALESCE(excluded.device_id, cloud_engine_runs.device_id),
                 status = excluded.status,
                 progress_percent = excluded.progress_percent,
                 summary_json = excluded.summary_json,
+                progress_json = COALESCE($10, cloud_engine_runs.progress_json),
+                steps_json = COALESCE($11, cloud_engine_runs.steps_json),
+                events_json = COALESCE($12, cloud_engine_runs.events_json),
                 started_at = COALESCE(excluded.started_at, cloud_engine_runs.started_at),
                 finished_at = COALESCE(excluded.finished_at, cloud_engine_runs.finished_at),
                 updated_at = excluded.updated_at",
@@ -3749,6 +4291,9 @@ mod pg {
         .bind(&run.status)
         .bind(run.progress_percent)
         .bind(normalize_json_object(run.summary.clone()))
+        .bind(progress_json)
+        .bind(steps_json)
+        .bind(events_json)
         .bind(started_ts)
         .bind(finished_ts)
         .bind(ts)
@@ -3835,9 +4380,24 @@ mod pg {
                 decision_type = excluded.decision_type,
                 prompt = excluded.prompt,
                 options_json = excluded.options_json,
-                status = excluded.status,
-                selected_option = COALESCE(excluded.selected_option, cloud_engine_decisions.selected_option),
-                resolved_at = COALESCE(excluded.resolved_at, cloud_engine_decisions.resolved_at),
+                status = CASE
+                    WHEN cloud_engine_decisions.status IN ('answered', 'resolved', 'timed_out')
+                         AND excluded.status = 'pending'
+                    THEN cloud_engine_decisions.status
+                    ELSE excluded.status
+                END,
+                selected_option = CASE
+                    WHEN cloud_engine_decisions.status IN ('answered', 'resolved', 'timed_out')
+                         AND excluded.status = 'pending'
+                    THEN cloud_engine_decisions.selected_option
+                    ELSE COALESCE(excluded.selected_option, cloud_engine_decisions.selected_option)
+                END,
+                resolved_at = CASE
+                    WHEN cloud_engine_decisions.status IN ('answered', 'resolved', 'timed_out')
+                         AND excluded.status = 'pending'
+                    THEN cloud_engine_decisions.resolved_at
+                    ELSE COALESCE(excluded.resolved_at, cloud_engine_decisions.resolved_at)
+                END,
                 updated_at = excluded.updated_at",
         )
         .bind(id)
@@ -3983,6 +4543,36 @@ mod pg {
         Ok(row.as_ref().map(map_command_row))
     }
 
+    pub(super) async fn fetch_engine_command(
+        pool: &PgPool,
+        engine_id: &str,
+        command_id: &str,
+    ) -> Result<Option<CloudCommandView>, CloudServiceError> {
+        let row = sqlx::query(
+            "SELECT id, engine_id, user_uuid_id, command_type, payload_json, status, result_json, error_code, error_message, dispatched_at, completed_at, created_at, updated_at
+             FROM cloud_commands WHERE engine_id = $1 AND id = $2",
+        )
+        .bind(engine_id)
+        .bind(command_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.as_ref().map(map_command_row))
+    }
+
+    pub(super) async fn fetch_engine_catalog(
+        pool: &PgPool,
+        engine_id: &str,
+    ) -> Result<Value, CloudServiceError> {
+        let val: Option<Value> =
+            sqlx::query_scalar("SELECT catalog_json FROM cloud_engines WHERE id = $1")
+                .bind(engine_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(db_err)?;
+        Ok(val.unwrap_or_else(|| json!({})))
+    }
+
     pub(super) async fn apply_heartbeat_engine_update(
         pool: &PgPool,
         engine_id: &str,
@@ -3990,14 +4580,43 @@ mod pg {
         now: &str,
     ) -> Result<(), CloudServiceError> {
         let ts = parse_pg_ts(now)?;
+        let pending_types: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT command_type FROM cloud_commands
+             WHERE engine_id = $1 AND status IN ('queued', 'dispatched')",
+        )
+        .bind(engine_id)
+        .fetch_all(pool)
+        .await
+        .map_err(db_err)?;
+
+        let has_pending_policy = pending_types
+            .iter()
+            .any(|t| t == "update_allocation_policy");
+        let has_pending_queue = pending_types
+            .iter()
+            .any(|t| t == "stop_queue" || t == "resume_queue");
+
         let caps = req
             .capabilities
             .as_ref()
             .map(|v| normalize_json_object(v.clone()));
-        let policy = req
-            .allocation_policy
+        let policy = if has_pending_policy {
+            None
+        } else {
+            req.allocation_policy
+                .as_ref()
+                .map(|v| normalize_json_object(v.clone()))
+        };
+        let queue_paused = if has_pending_queue {
+            None
+        } else {
+            req.queue_paused
+        };
+        let catalog = req
+            .catalog
             .as_ref()
-            .map(|v| normalize_json_object(v.clone()));
+            .and_then(|c| serde_json::to_value(c).ok());
+
         sqlx::query(
             "UPDATE cloud_engines
              SET status = 'online',
@@ -4006,17 +4625,19 @@ mod pg {
                  capabilities_json = COALESCE($3, capabilities_json),
                  allocation_policy_json = COALESCE($4, allocation_policy_json),
                  queue_paused = COALESCE($5, queue_paused),
-                 last_heartbeat_at = $6,
+                 catalog_json = COALESCE($6, catalog_json),
+                 last_heartbeat_at = $7,
                  last_error_code = NULL,
                  last_error_text = NULL,
-                 updated_at = $6
-             WHERE id = $7",
+                 updated_at = $7
+             WHERE id = $8",
         )
         .bind(req.hostname.as_deref())
         .bind(req.engine_version.as_deref())
         .bind(caps)
         .bind(policy)
-        .bind(req.queue_paused)
+        .bind(queue_paused)
+        .bind(catalog)
         .bind(ts)
         .bind(engine_id)
         .execute(pool)
@@ -4100,6 +4721,30 @@ mod pg {
     ) -> Result<(), CloudServiceError> {
         let ts = parse_pg_ts(now)?;
         let mut tx = pool.begin().await.map_err(db_err)?;
+        let pending_payloads: Vec<Value> = sqlx::query_scalar(
+            "SELECT payload_json FROM cloud_commands
+             WHERE engine_id = $1
+               AND status IN ('queued', 'dispatched')
+               AND command_type IN (
+                   'create_device_group',
+                   'update_device_group',
+                   'delete_device_group',
+                   'add_device_group_member',
+                   'remove_device_group_member'
+               )",
+        )
+        .bind(engine_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+        let mut protected_group_ids = HashSet::new();
+        for val in pending_payloads {
+            if let Some(gid) = val.get("group_id").and_then(Value::as_str) {
+                protected_group_ids.insert(gid.to_owned());
+            }
+        }
+
         let current_ids: HashSet<&str> = groups.iter().map(|g| g.group_id.as_str()).collect();
         let existing_ids: Vec<String> =
             sqlx::query_scalar("SELECT group_id FROM cloud_engine_groups WHERE engine_id = $1")
@@ -4109,7 +4754,7 @@ mod pg {
                 .map_err(db_err)?;
 
         for old_id in existing_ids {
-            if !current_ids.contains(old_id.as_str()) {
+            if !current_ids.contains(old_id.as_str()) && !protected_group_ids.contains(&old_id) {
                 sqlx::query(
                     "DELETE FROM cloud_engine_groups WHERE engine_id = $1 AND group_id = $2",
                 )
@@ -4122,6 +4767,9 @@ mod pg {
         }
 
         for g in groups {
+            if protected_group_ids.contains(&g.group_id) {
+                continue;
+            }
             let id = Uuid::new_v4().to_string();
             let members_json = json!(g.member_device_ids);
             sqlx::query(

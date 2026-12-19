@@ -43,3 +43,12 @@ pub struct VersionData {
     pub version: String,
     pub deployed_at: String,
 }
+
+pub(crate) fn deserialize_double_option<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}

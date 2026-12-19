@@ -240,6 +240,8 @@ pub enum AdbError {
     Timeout { seconds: u64 },
 }
 
+pub type ForegroundAppComponent = (String, Option<String>);
+
 pub trait AdbClient: Send + Sync {
     fn list_devices(&self) -> BoxFuture<'_, Result<Vec<DiscoveredAdbDevice>, AdbError>>;
 
@@ -263,6 +265,38 @@ pub trait AdbClient: Send + Sync {
         endpoint: &'a str,
         action: &'a AdbAction,
     ) -> BoxFuture<'a, Result<AdbActionOutput, AdbError>>;
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>>;
+}
+
+pub fn resolve_adb_path_with<F, E>(get_env: F, exists: E) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&std::path::Path) -> bool,
+{
+    if let Some(explicit) = get_env("AUTODROID_ADB_PATH")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(explicit);
+    }
+
+    for sdk_var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(sdk_root) = get_env(sdk_var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            let candidate = PathBuf::from(sdk_root).join("platform-tools").join("adb");
+            if exists(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("adb")
 }
 
 #[derive(Debug, Clone)]
@@ -286,11 +320,7 @@ impl CommandAdbClient {
     }
 
     pub fn from_env() -> Self {
-        let path = std::env::var("AUTODROID_ADB_PATH")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "adb".to_owned());
+        let path = resolve_adb_path_with(|k| std::env::var(k).ok(), |p| p.exists());
         Self::new(path)
     }
 
@@ -377,7 +407,7 @@ impl AdbClient for CommandAdbClient {
     ) -> BoxFuture<'a, Result<DeviceIdentityProbe, AdbError>> {
         Box::pin(async move {
             validate_endpoint(endpoint)?;
-            let hardware_serial = self
+            let mut hardware_serial = self
                 .run_shell_prop(endpoint, "ro.serialno")
                 .await
                 .or(self.run_shell_prop(endpoint, "ro.boot.serialno").await);
@@ -397,6 +427,46 @@ impl AdbClient for CommandAdbClient {
                 .ok()
                 .and_then(clean_optional)
                 .filter(|val| val != "null");
+
+            let has_usable_android_id = android_id.as_deref().is_some_and(|aid| {
+                let lower = aid.to_ascii_lowercase();
+                lower != "9774d56d682e549c" && lower != "0000000000000000"
+            });
+
+            if hardware_serial.is_none() && !has_usable_android_id {
+                let bt_mac = self
+                    .run_device_args(
+                        endpoint,
+                        vec![
+                            "shell".to_owned(),
+                            "settings".to_owned(),
+                            "get".to_owned(),
+                            "secure".to_owned(),
+                            "bluetooth_address".to_owned(),
+                        ],
+                    )
+                    .await
+                    .ok()
+                    .and_then(|raw| normalize_mac_address(&raw));
+                let wifi_mac = if bt_mac.is_none() {
+                    self.run_device_args(
+                        endpoint,
+                        vec![
+                            "shell".to_owned(),
+                            "cat".to_owned(),
+                            "/sys/class/net/wlan0/address".to_owned(),
+                        ],
+                    )
+                    .await
+                    .ok()
+                    .and_then(|raw| normalize_mac_address(&raw))
+                } else {
+                    None
+                };
+                if let Some(mac) = bt_mac.or(wifi_mac) {
+                    hardware_serial = Some(format!("mac:{mac}"));
+                }
+            }
 
             let manufacturer = self
                 .run_shell_prop(endpoint, "ro.product.manufacturer")
@@ -469,10 +539,28 @@ impl AdbClient for CommandAdbClient {
             let success = stdout.to_ascii_lowercase().contains("successfully paired")
                 || !stdout.to_ascii_lowercase().contains("failed");
 
+            let mut connected_endpoint = None;
+            if success && req.connect_port.is_none() {
+                let mdns_args = vec!["mdns".to_owned(), "services".to_owned()];
+                if let Ok(mdns_out) = self.run_text(&mdns_args).await
+                    && let Some(port) = parse_mdns_connect_port(&mdns_out, req.host.trim())
+                {
+                    let connect_req = WifiConnectRequest {
+                        host: req.host.trim().to_owned(),
+                        port,
+                    };
+                    if let Ok(conn_res) = self.connect_wifi(&connect_req).await
+                        && conn_res.success
+                    {
+                        connected_endpoint = Some(conn_res.endpoint);
+                    }
+                }
+            }
+
             Ok(AdbPairResult {
                 success,
                 endpoint,
-                connected_endpoint: None,
+                connected_endpoint,
                 message: stdout.replace(code, "[redacted]").trim().to_owned(),
             })
         })
@@ -593,6 +681,88 @@ impl AdbClient for CommandAdbClient {
             }
         })
     }
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>> {
+        Box::pin(async move {
+            validate_endpoint(endpoint)?;
+            let window_args = vec![
+                "shell".to_owned(),
+                "dumpsys".to_owned(),
+                "window".to_owned(),
+            ];
+            if let Ok(window_out) = self.run_device_args(endpoint, window_args).await
+                && let Some(found) = parse_foreground_app(&window_out)
+            {
+                return Ok(Some(found));
+            }
+
+            let activity_args = vec![
+                "shell".to_owned(),
+                "dumpsys".to_owned(),
+                "activity".to_owned(),
+                "activities".to_owned(),
+            ];
+            let act_out = self.run_device_args(endpoint, activity_args).await?;
+            Ok(parse_foreground_app(&act_out))
+        })
+    }
+}
+
+fn extract_component_from_line(line: &str) -> Option<(String, Option<String>)> {
+    for raw_token in line.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| matches!(c, '{' | '}' | ',' | ';'));
+        let Some((pkg_part, act_part)) = token.split_once('/') else {
+            continue;
+        };
+        let pkg = pkg_part.trim();
+        let act = act_part.trim();
+        if pkg.is_empty()
+            || pkg.eq_ignore_ascii_case("null")
+            || !pkg.contains('.')
+            || !pkg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+        {
+            continue;
+        }
+        let activity = if act.is_empty() || act.eq_ignore_ascii_case("null") {
+            None
+        } else {
+            Some(act.to_owned())
+        };
+        return Some((pkg.to_owned(), activity));
+    }
+    None
+}
+
+pub fn parse_foreground_app(output: &str) -> Option<(String, Option<String>)> {
+    let priority_markers = [
+        "mCurrentFocus",
+        "topResumedActivity",
+        "mResumedActivity",
+        "mFocusedApp",
+    ];
+    for marker in priority_markers {
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if !line.contains(marker) {
+                continue;
+            }
+            if line.contains("StatusBar")
+                || line.contains("NavigationBar")
+                || line.contains("NotificationShade")
+            {
+                continue;
+            }
+            if let Some(parsed) = extract_component_from_line(line) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
 }
 
 pub fn infer_transport_kind(endpoint: &str) -> AdbTransportKind {
@@ -603,6 +773,45 @@ pub fn infer_transport_kind(endpoint: &str) -> AdbTransportKind {
     } else {
         AdbTransportKind::Usb
     }
+}
+
+pub fn normalize_mac_address(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.len() != 17 {
+        return None;
+    }
+    let valid_format = trimmed
+        .split(':')
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter(|part| part.len() == 2 && part.chars().all(|c| c.is_ascii_hexdigit()))
+        .count()
+        == 6;
+    if !valid_format || trimmed == "02:00:00:00:00:00" || trimmed == "00:00:00:00:00:00" {
+        return None;
+    }
+    Some(trimmed)
+}
+
+pub fn parse_mdns_connect_port(stdout: &str, target_host: &str) -> Option<u16> {
+    let target = target_host.trim();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || !line.contains("_adb-tls-connect._tcp") {
+            continue;
+        }
+        // Format: "<service_name>\t_adb-tls-connect._tcp\t<host>:<port>" (or whitespace-separated)
+        let last_token = line.split_whitespace().last()?;
+        let (host_part, port_str) = last_token.rsplit_once(':')?;
+        let host_clean = host_part.trim_matches(|c| c == '[' || c == ']');
+        if host_clean == target
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            return Some(port);
+        }
+    }
+    None
 }
 
 pub fn parse_adb_devices_output(output: &str) -> Vec<DiscoveredAdbDevice> {
