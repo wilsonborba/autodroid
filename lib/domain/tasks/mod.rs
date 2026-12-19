@@ -1,3 +1,5 @@
+pub mod dispatcher;
+
 use crate::core::settings::ServiceKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
