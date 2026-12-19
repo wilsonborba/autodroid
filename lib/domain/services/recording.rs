@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::core::logs::Redactor;
 use crate::dal::DbPool;
 use crate::domain::models::{
     ActionObservation, ActionOutcomeKind, RecordObservationResult, RecordedScreen,
@@ -401,15 +402,27 @@ pub fn compute_next_ewma(prev_ewma: f64, sample_count_before: i64, new_duration_
 #[derive(Clone)]
 pub struct RecordingService {
     db: DbPool,
+    redactor: Redactor,
 }
 
 impl RecordingService {
     pub fn new(db: DbPool) -> Self {
-        Self { db }
+        Self {
+            db,
+            redactor: Redactor::default(),
+        }
+    }
+
+    pub fn with_redactor(db: DbPool, redactor: Redactor) -> Self {
+        Self { db, redactor }
     }
 
     pub fn db(&self) -> &DbPool {
         &self.db
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.redactor
     }
 
     pub async fn upsert_screen(
@@ -423,6 +436,8 @@ impl RecordingService {
                 "package_name is required for screen snapshot".to_owned(),
             ));
         }
+        let clean_snapshot = redact_snapshot(snapshot, &self.redactor, None);
+        let snapshot = &clean_snapshot;
         let (fingerprint, structural_signature) = compute_screen_fingerprint(snapshot);
         let existing_for_pkg = self.list_screens(Some(&snapshot.package_name)).await?;
 
@@ -1098,6 +1113,14 @@ impl RecordingService {
         &self,
         obs: &ScreenObservation,
     ) -> Result<RecordObservationResult, RecordingError> {
+        self.record_observation_with_secrets(obs, &[]).await
+    }
+
+    pub async fn record_observation_with_secrets(
+        &self,
+        obs: &ScreenObservation,
+        extra_secrets: &[String],
+    ) -> Result<RecordObservationResult, RecordingError> {
         if obs.package_name.trim().is_empty() {
             return Err(RecordingError::Validation(
                 "package_name is required".to_owned(),
@@ -1108,6 +1131,38 @@ impl RecordingService {
                 "action_type is required".to_owned(),
             ));
         }
+
+        let extra_redactor = if extra_secrets.is_empty() {
+            None
+        } else {
+            Some(Redactor::from_secrets(extra_secrets.to_vec()))
+        };
+
+        let mut sanitized_obs = obs.clone();
+        sanitized_obs.selector = redact_json_value(
+            &sanitized_obs.selector,
+            &self.redactor,
+            extra_redactor.as_ref(),
+        );
+        sanitized_obs.action_payload = redact_json_value(
+            &sanitized_obs.action_payload,
+            &self.redactor,
+            extra_redactor.as_ref(),
+        );
+        sanitized_obs.context = redact_json_value(
+            &sanitized_obs.context,
+            &self.redactor,
+            extra_redactor.as_ref(),
+        );
+        sanitized_obs.from_screen = sanitized_obs
+            .from_screen
+            .as_ref()
+            .map(|s| redact_snapshot(s, &self.redactor, extra_redactor.as_ref()));
+        sanitized_obs.to_screen = sanitized_obs
+            .to_screen
+            .as_ref()
+            .map(|s| redact_snapshot(s, &self.redactor, extra_redactor.as_ref()));
+        let obs = &sanitized_obs;
 
         let observed_at = obs.observed_at.unwrap_or_else(Utc::now);
         let created_at = Utc::now();
@@ -1157,10 +1212,12 @@ impl RecordingService {
         let from_id = from_screen.as_ref().map(|s| s.id.as_str());
         let to_id = to_screen.as_ref().map(|s| s.id.as_str());
         let target_edge_to_id = match obs.outcome_kind {
-            ActionOutcomeKind::ConfirmedArrival => to_id.or(obs.expected_screen_id.as_deref()),
-            ActionOutcomeKind::WrongScreen
-            | ActionOutcomeKind::Unknown
-            | ActionOutcomeKind::CommandSent => obs.expected_screen_id.as_deref(),
+            ActionOutcomeKind::ConfirmedArrival | ActionOutcomeKind::CommandSent => {
+                to_id.or(obs.expected_screen_id.as_deref())
+            }
+            ActionOutcomeKind::WrongScreen | ActionOutcomeKind::Unknown => {
+                obs.expected_screen_id.as_deref()
+            }
         };
 
         let transition = self
@@ -1833,4 +1890,106 @@ fn parse_observation_pg(row: &sqlx::postgres::PgRow) -> Result<ActionObservation
         observed_at: row.try_get("observed_at")?,
         created_at: row.try_get("created_at")?,
     })
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "csrf",
+        "api_key",
+        "service_key",
+        "pairing_code",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+}
+
+pub fn redact_text_preserving_lines(
+    raw: &str,
+    base: &Redactor,
+    extra: Option<&Redactor>,
+) -> String {
+    let lines: Vec<String> = raw
+        .split('\n')
+        .map(|line| {
+            let step1 = base.clean(line);
+            if let Some(ex) = extra {
+                ex.clean(&step1)
+            } else {
+                step1
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+pub fn redact_json_value(value: &Value, base: &Redactor, extra: Option<&Redactor>) -> Value {
+    match value {
+        Value::String(s) => {
+            let step1 = base.clean(s);
+            let step2 = if let Some(ex) = extra {
+                ex.clean(&step1)
+            } else {
+                step1
+            };
+            Value::String(step2)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| redact_json_value(v, base, extra))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if is_sensitive_key(k) && !v.is_null() {
+                    out.insert(k.clone(), Value::String("[redacted]".to_owned()));
+                } else {
+                    out.insert(k.clone(), redact_json_value(v, base, extra));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn redact_snapshot(
+    snap: &ScreenSnapshot,
+    base: &Redactor,
+    extra: Option<&Redactor>,
+) -> ScreenSnapshot {
+    let mut out = snap.clone();
+    out.title = out
+        .title
+        .as_deref()
+        .map(|t| redact_text_preserving_lines(t, base, extra));
+    out.hierarchy_xml = out
+        .hierarchy_xml
+        .as_deref()
+        .map(|xml| redact_text_preserving_lines(xml, base, extra));
+    out.elements = out
+        .elements
+        .into_iter()
+        .map(|mut el| {
+            el.text = el
+                .text
+                .as_deref()
+                .map(|t| redact_text_preserving_lines(t, base, extra));
+            el.content_desc = el
+                .content_desc
+                .as_deref()
+                .map(|t| redact_text_preserving_lines(t, base, extra));
+            el
+        })
+        .collect();
+    out.metadata = redact_json_value(&out.metadata, base, extra);
+    out
 }

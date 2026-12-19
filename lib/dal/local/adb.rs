@@ -240,6 +240,8 @@ pub enum AdbError {
     Timeout { seconds: u64 },
 }
 
+pub type ForegroundAppComponent = (String, Option<String>);
+
 pub trait AdbClient: Send + Sync {
     fn list_devices(&self) -> BoxFuture<'_, Result<Vec<DiscoveredAdbDevice>, AdbError>>;
 
@@ -263,6 +265,38 @@ pub trait AdbClient: Send + Sync {
         endpoint: &'a str,
         action: &'a AdbAction,
     ) -> BoxFuture<'a, Result<AdbActionOutput, AdbError>>;
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>>;
+}
+
+pub fn resolve_adb_path_with<F, E>(get_env: F, exists: E) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&std::path::Path) -> bool,
+{
+    if let Some(explicit) = get_env("AUTODROID_ADB_PATH")
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(explicit);
+    }
+
+    for sdk_var in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(sdk_root) = get_env(sdk_var)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            let candidate = PathBuf::from(sdk_root).join("platform-tools").join("adb");
+            if exists(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("adb")
 }
 
 #[derive(Debug, Clone)]
@@ -286,11 +320,7 @@ impl CommandAdbClient {
     }
 
     pub fn from_env() -> Self {
-        let path = std::env::var("AUTODROID_ADB_PATH")
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "adb".to_owned());
+        let path = resolve_adb_path_with(|k| std::env::var(k).ok(), |p| p.exists());
         Self::new(path)
     }
 
@@ -651,6 +681,88 @@ impl AdbClient for CommandAdbClient {
             }
         })
     }
+
+    fn get_foreground_app<'a>(
+        &'a self,
+        endpoint: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppComponent>, AdbError>> {
+        Box::pin(async move {
+            validate_endpoint(endpoint)?;
+            let window_args = vec![
+                "shell".to_owned(),
+                "dumpsys".to_owned(),
+                "window".to_owned(),
+            ];
+            if let Ok(window_out) = self.run_device_args(endpoint, window_args).await
+                && let Some(found) = parse_foreground_app(&window_out)
+            {
+                return Ok(Some(found));
+            }
+
+            let activity_args = vec![
+                "shell".to_owned(),
+                "dumpsys".to_owned(),
+                "activity".to_owned(),
+                "activities".to_owned(),
+            ];
+            let act_out = self.run_device_args(endpoint, activity_args).await?;
+            Ok(parse_foreground_app(&act_out))
+        })
+    }
+}
+
+fn extract_component_from_line(line: &str) -> Option<(String, Option<String>)> {
+    for raw_token in line.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| matches!(c, '{' | '}' | ',' | ';'));
+        let Some((pkg_part, act_part)) = token.split_once('/') else {
+            continue;
+        };
+        let pkg = pkg_part.trim();
+        let act = act_part.trim();
+        if pkg.is_empty()
+            || pkg.eq_ignore_ascii_case("null")
+            || !pkg.contains('.')
+            || !pkg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_'))
+        {
+            continue;
+        }
+        let activity = if act.is_empty() || act.eq_ignore_ascii_case("null") {
+            None
+        } else {
+            Some(act.to_owned())
+        };
+        return Some((pkg.to_owned(), activity));
+    }
+    None
+}
+
+pub fn parse_foreground_app(output: &str) -> Option<(String, Option<String>)> {
+    let priority_markers = [
+        "mCurrentFocus",
+        "topResumedActivity",
+        "mResumedActivity",
+        "mFocusedApp",
+    ];
+    for marker in priority_markers {
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if !line.contains(marker) {
+                continue;
+            }
+            if line.contains("StatusBar")
+                || line.contains("NavigationBar")
+                || line.contains("NotificationShade")
+            {
+                continue;
+            }
+            if let Some(parsed) = extract_component_from_line(line) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
 }
 
 pub fn infer_transport_kind(endpoint: &str) -> AdbTransportKind {
