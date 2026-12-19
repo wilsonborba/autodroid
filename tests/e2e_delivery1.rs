@@ -373,7 +373,7 @@ async fn routers_construct_without_route_collisions_and_honor_asodya_base_contra
         assert_eq!(ver["message"]["code"], "version_retrieved");
         assert_eq!(ver["data"]["app_id"], "autodroid");
         assert_eq!(ver["data"]["service"], expected_service);
-        assert_eq!(ver["data"]["version"], "2.0.0");
+        assert_eq!(ver["data"]["version"], env!("CARGO_PKG_VERSION"));
         let deployed_at = ver["data"]["deployed_at"].as_str().expect("deployed_at");
         assert!(deployed_at.ends_with("+07:00"));
         DateTime::parse_from_rfc3339(deployed_at).expect("valid RFC3339 deployed_at");
