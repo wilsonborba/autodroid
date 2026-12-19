@@ -1,6 +1,31 @@
 # Changelog
 
 
+## v2.1.0 - 2026-12-19
+
+
+### Bug Fixes
+
+- Implement real EngineStepExecutor, policy-enforced non-blocking dispatcher, takeover/A9.3 restore, and emulator/feedback fixes (#85)
+
+- Full cross-network parity, CSRF enrollment, heartbeat guard, security, installer wiring, and CouchDB store (#86)
+
+- Replace ScriptedDeviceDriver with AdbDeviceDriver, auto screen capture, redaction, and planner fixes (#84)
+
+- Use real AdbDeviceDriver in EngineRemoteCommandHandler (#86)
+
+- Clear group description on null, honor RUST_LOG, and recover null-heartbeat orphans
+
+
+### Chores
+
+- Back-merge v2.0.0 from main to development
+
+- Back-merge v2.0.0 from main to feature/main
+
+- Promote feature/main to development for v2.1.0
+
+
 ## v2.0.0 - 2026-12-19
 
 
@@ -48,6 +73,10 @@
 - Scaffold autodroid foundation
 
 - Promote feature/main to development for v2.0.0
+
+- Prepare v2.0.0 changelog
+
+- Merge release/v2.0.0 into main
 
 
 ### Documentation
