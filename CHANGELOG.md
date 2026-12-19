@@ -1,6 +1,28 @@
 # Changelog
 
 
+## v2.2.0 - 2026-12-19
+
+
+### Chores
+
+- Back-merge v2.1.0 from main to development
+
+- Back-merge v2.1.0 from main to feature/main
+
+- Promote feature/main to development for v2.2.0
+
+
+### Features
+
+- Add schema_versions registry and CouchDB guardrail before writes (#92)
+
+
+### Refactoring
+
+- Remove /me/ prefix from all 52 engine routes (#94)
+
+
 ## v2.1.0 - 2026-12-19
 
 
@@ -24,6 +46,10 @@
 - Back-merge v2.0.0 from main to feature/main
 
 - Promote feature/main to development for v2.1.0
+
+- Prepare v2.1.0
+
+- Merge release/v2.1.0 into main
 
 
 ## v2.0.0 - 2026-12-19
