@@ -705,6 +705,7 @@ async fn engine_delivery1_full_lifecycle_via_real_router() {
             poll_interval: Duration::from_millis(20),
             heartbeat_timeout: Duration::from_secs(60),
             max_steps_per_tick: 16,
+            ..Default::default()
         },
     ));
     let (disp_stop_tx, disp_stop_rx) = watch::channel(false);

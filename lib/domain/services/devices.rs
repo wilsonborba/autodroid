@@ -191,6 +191,8 @@ impl DeviceService {
     ) -> Result<DiscoverDevicesResult, DeviceServiceError> {
         let discovered = self.adb.list_devices().await?;
         let discovered_count = discovered.len();
+        let seen_endpoints: HashSet<String> =
+            discovered.iter().map(|d| d.endpoint.clone()).collect();
         let mut merged_count = 0usize;
         let mut pending_confirmation_count = 0usize;
         let now = Utc::now();
@@ -218,6 +220,10 @@ impl DeviceService {
             }
         }
 
+        // Mark vanished transports (and devices with no remaining live transport) offline.
+        self.mark_vanished_devices_offline(&seen_endpoints, now)
+            .await?;
+
         let devices = self.list_devices().await?;
         Ok(DiscoverDevicesResult {
             discovered_count,
@@ -225,6 +231,73 @@ impl DeviceService {
             pending_confirmation_count,
             devices,
         })
+    }
+
+    async fn mark_vanished_devices_offline(
+        &self,
+        seen_endpoints: &HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(), DeviceServiceError> {
+        let existing = self.list_devices().await?;
+        for mut dev in existing {
+            let mut changed = false;
+            for transport in &mut dev.transports {
+                if !seen_endpoints.contains(&transport.endpoint) && transport.state != "offline" {
+                    transport.state = "offline".to_owned();
+                    changed = true;
+                    match &self.db {
+                        DbPool::Sqlite(pool) => {
+                            sqlx::query(
+                                "UPDATE device_transports SET state = 'offline', updated_at = ? WHERE id = ?",
+                            )
+                            .bind(fmt_ts(now))
+                            .bind(&transport.id)
+                            .execute(pool)
+                            .await?;
+                        }
+                        DbPool::Postgres(pool) => {
+                            sqlx::query(
+                                "UPDATE device_transports SET state = 'offline', updated_at = $1 WHERE id = $2",
+                            )
+                            .bind(now)
+                            .bind(&transport.id)
+                            .execute(pool)
+                            .await?;
+                        }
+                    }
+                }
+            }
+
+            let (agg_state, active_tid) = compute_aggregate_state(&dev.transports);
+            let active_tid_owned = active_tid.map(ToOwned::to_owned);
+            if changed || dev.state != agg_state || dev.active_transport_id != active_tid_owned {
+                match &self.db {
+                    DbPool::Sqlite(pool) => {
+                        sqlx::query(
+                            "UPDATE devices SET state = ?, active_transport_id = ?, updated_at = ? WHERE id = ?",
+                        )
+                        .bind(agg_state)
+                        .bind(&active_tid_owned)
+                        .bind(fmt_ts(now))
+                        .bind(&dev.id)
+                        .execute(pool)
+                        .await?;
+                    }
+                    DbPool::Postgres(pool) => {
+                        sqlx::query(
+                            "UPDATE devices SET state = $1, active_transport_id = $2, updated_at = $3 WHERE id = $4",
+                        )
+                        .bind(agg_state)
+                        .bind(&active_tid_owned)
+                        .bind(now)
+                        .bind(&dev.id)
+                        .execute(pool)
+                        .await?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn pair_wifi(
@@ -359,6 +432,37 @@ impl DeviceService {
         }
     }
 
+    pub(crate) async fn execute_raw_adb_action(
+        &self,
+        device_id: &str,
+        action: &AdbAction,
+    ) -> Result<
+        (
+            Device,
+            String,
+            String,
+            crate::dal::local::adb::AdbActionOutput,
+        ),
+        DeviceServiceError,
+    > {
+        let device = self.get_device(device_id).await?;
+        if device.identity_status == IdentityStatus::WaitingIdentityConfirmation {
+            return Err(DeviceServiceError::Conflict(format!(
+                "Device '{device_id}' requires identity confirmation before executing actions."
+            )));
+        }
+
+        let transport = select_authorized_transport(&device).ok_or_else(|| {
+            DeviceServiceError::Conflict(format!(
+                "Device '{device_id}' has no authorized transport available."
+            ))
+        })?;
+        let endpoint = transport.endpoint.clone();
+        let transport_type = transport.transport_type.clone();
+        let output = self.adb.execute_action(&endpoint, action).await?;
+        Ok((device, endpoint, transport_type, output))
+    }
+
     pub async fn execute_device_action(
         &self,
         device_id: &str,
@@ -374,23 +478,9 @@ impl DeviceService {
         req: &DeviceActionRequest,
         user_uuid_id: Option<&str>,
     ) -> Result<DeviceActionResult, DeviceServiceError> {
-        let device = self.get_device(device_id).await?;
-        if device.identity_status == IdentityStatus::WaitingIdentityConfirmation {
-            return Err(DeviceServiceError::Conflict(format!(
-                "Device '{device_id}' requires identity confirmation before executing actions."
-            )));
-        }
-
-        let transport = select_authorized_transport(&device).ok_or_else(|| {
-            DeviceServiceError::Conflict(format!(
-                "Device '{device_id}' has no authorized transport available."
-            ))
-        })?;
-        let endpoint = transport.endpoint.clone();
-        let transport_type = transport.transport_type.clone();
-
         let started = Instant::now();
-        let output = self.adb.execute_action(&endpoint, &req.action).await?;
+        let (device, endpoint, transport_type, output) =
+            self.execute_raw_adb_action(device_id, &req.action).await?;
         let duration_ms = started.elapsed().as_millis() as i64;
 
         let observation_id = self
@@ -1994,8 +2084,9 @@ async fn sqlite_device_has_active_run(
     device_id: &str,
 ) -> Result<bool, DeviceServiceError> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(1) FROM runs WHERE device_id = ? AND status IN ('queued', 'running', 'waiting_decision')",
+        "SELECT COUNT(1) FROM runs WHERE (device_id = ? OR reserved_device_id = ?) AND status IN ('queued', 'running', 'waiting_for_decision', 'waiting_for_sign_in', 'paused_unknown_outcome')",
     )
+    .bind(device_id)
     .bind(device_id)
     .fetch_one(pool)
     .await?;
@@ -2637,7 +2728,7 @@ async fn pg_device_has_active_run(
     device_id: &str,
 ) -> Result<bool, DeviceServiceError> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(1) FROM runs WHERE device_id = $1 AND status IN ('queued', 'running', 'waiting_decision')",
+        "SELECT COUNT(1) FROM runs WHERE (device_id = $1 OR reserved_device_id = $1) AND status IN ('queued', 'running', 'waiting_for_decision', 'waiting_for_sign_in', 'paused_unknown_outcome')",
     )
     .bind(device_id)
     .fetch_one(pool)

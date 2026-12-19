@@ -37,6 +37,12 @@ impl Redactor {
         }
     }
 
+    pub fn with_additional_secrets(&self, additional: Vec<String>) -> Self {
+        let mut combined = (*self.secrets).clone();
+        combined.extend(additional);
+        Self::from_secrets(combined)
+    }
+
     pub fn clean(&self, raw: &str) -> String {
         let mut value = raw.replace(['\r', '\n'], "\\n");
         for secret in self.secrets.iter() {

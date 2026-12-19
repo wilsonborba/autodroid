@@ -1,7 +1,15 @@
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
+use futures_util::stream::{Stream, StreamExt};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio_stream::wrappers::BroadcastStream;
 
 use crate::core::logs::Redactor;
 use crate::core::response::{ApiError, ApiResponse};
@@ -19,6 +27,8 @@ use crate::presentation::api::AppState;
 fn queue_service(state: &AppState) -> QueueService {
     let redactor = Redactor::from_settings(state.system.settings());
     QueueService::with_redactor(state.system.db().clone(), redactor)
+        .with_devices(state.devices.clone())
+        .with_events(state.queue_events.clone())
 }
 
 fn extract_user_uuid(headers: &HeaderMap) -> Option<String> {
@@ -80,6 +90,7 @@ pub fn routes() -> Router<AppState> {
         .route("/queue/resume", post(queue_resume_handler))
         .route("/queue/settings", patch(queue_settings_handler))
         .route("/runs", post(submit_run_handler).get(list_runs_handler))
+        .route("/runs/events/stream", get(run_events_stream_handler))
         .route(
             "/runs/{id}",
             get(get_run_handler).delete(delete_run_handler),
@@ -88,6 +99,7 @@ pub fn routes() -> Router<AppState> {
         .route("/runs/{id}/steps", get(get_run_steps_handler))
         .route("/runs/{id}/events", get(get_run_events_handler))
         .route("/runs/{id}/pause", post(pause_run_handler))
+        .route("/runs/{id}/sign-in", post(sign_in_pause_handler))
         .route("/runs/{id}/resume", post(resume_run_handler))
         .route("/runs/{id}/cancel", post(cancel_run_handler))
         .route("/runs/{id}/force-stop", post(force_stop_run_handler))
@@ -375,6 +387,71 @@ async fn reprioritize_run_handler(
 // -----------------------------------------------------------------------------
 // Decision handlers
 // -----------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct SignInPauseRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    observed_screen: Option<Value>,
+}
+
+#[derive(serde::Serialize)]
+struct SignInPauseData {
+    run: Run,
+    pause_notice: PauseNotice,
+}
+
+async fn sign_in_pause_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<SignInPauseRequest>>,
+) -> Result<ApiResponse<SignInPauseData>, ApiError> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sign_in_required");
+    let (run, pause_notice) = queue_service(&state)
+        .pause_for_sign_in(&id, reason, req.observed_screen.as_ref())
+        .await
+        .map_err(map_err)?;
+    Ok(ApiResponse::ok(
+        "sign_in_pause_created",
+        "Run paused for human sign-in takeover.",
+        SignInPauseData { run, pause_notice },
+    ))
+}
+
+async fn run_events_stream_handler(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let receiver = state.queue_events.subscribe();
+    let stream = BroadcastStream::new(receiver).filter_map(|item| async move {
+        match item {
+            Ok(val) => {
+                let event_name = val
+                    .get("event_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("run_event")
+                    .to_owned();
+                let data = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned());
+                Some(Ok::<Event, Infallible>(
+                    Event::default().event(event_name).data(data),
+                ))
+            }
+            Err(_) => None,
+        }
+    });
+
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}
 
 #[derive(serde::Serialize)]
 struct CreatedDecisionData {

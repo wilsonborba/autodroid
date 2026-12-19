@@ -84,6 +84,7 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let system = SystemService::new(settings, db.clone(), remote);
     let state = AppState::new(system, hub);
     let devices_for_tasks = state.devices.clone();
+    let queue_events_for_tasks = state.queue_events.clone();
     let router = build_router(state);
 
     let listener = match TcpListener::bind(&bind_addr).await {
@@ -102,7 +103,9 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let mut task_handles: Vec<JoinHandle<()>> = Vec::new();
 
     if service == ServiceKind::Engine {
-        let queue = QueueService::with_redactor(db.clone(), redactor.clone());
+        let queue = QueueService::with_redactor(db.clone(), redactor.clone())
+            .with_devices(devices_for_tasks.clone())
+            .with_events(queue_events_for_tasks);
         let dispatcher = Arc::new(DispatcherTask::new(
             devices_for_tasks.clone(),
             queue.clone(),

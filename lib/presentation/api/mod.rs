@@ -14,6 +14,8 @@ use axum::extract::{Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::get;
 use futures_util::stream::{self, Stream, StreamExt};
+use serde_json::Value;
+use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::core::logs::LogHub;
@@ -25,6 +27,7 @@ use crate::presentation::api::schemas::{HealthData, LogsStreamQuery, ReadyData, 
 
 const DEFAULT_LOGS_REPLAY_LIMIT: usize = 50;
 const MAX_LOGS_REPLAY_LIMIT: usize = 256;
+const DEFAULT_QUEUE_EVENTS_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -32,17 +35,20 @@ pub struct AppState {
     pub logs: LogHub,
     pub tasks: TaskRegistry,
     pub devices: DeviceService,
+    pub queue_events: broadcast::Sender<Value>,
 }
 
 impl AppState {
     pub fn new(system: SystemService, logs: LogHub) -> Self {
         let tasks = TaskRegistry::new(system.settings().service);
         let devices = DeviceService::new(system.db().clone());
+        let (queue_events, _) = broadcast::channel(DEFAULT_QUEUE_EVENTS_CAPACITY);
         Self {
             system,
             logs,
             tasks,
             devices,
+            queue_events,
         }
     }
 
