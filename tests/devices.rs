@@ -1375,3 +1375,67 @@ async fn overlapping_groups_crud_associations_wifi_actions_and_ios_stub() {
     assert_eq!(ios_body["data"]["automation_verified"], false);
     assert_eq!(ios_body["data"]["status"], "disabled_experimental");
 }
+
+#[tokio::test]
+async fn patch_device_group_description_omit_update_and_clear_to_null() {
+    let app = setup_test_app().await;
+
+    let (status, created) = send_json(
+        &app.router,
+        Method::POST,
+        "/device-groups",
+        Some(json!({ "name": "DescGroup", "description": "initial description" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let group_id = created["data"]["id"].as_str().expect("group id").to_owned();
+    assert_eq!(created["data"]["description"], "initial description");
+
+    // 1. Omitting description leaves it unchanged
+    let (status, renamed) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/device-groups/{group_id}"),
+        Some(json!({ "name": "DescGroup_Renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(renamed["data"]["name"], "DescGroup_Renamed");
+    assert_eq!(renamed["data"]["description"], "initial description");
+
+    // 2. Providing a string updates description
+    let (status, updated) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/device-groups/{group_id}"),
+        Some(json!({ "description": "updated description" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["data"]["description"], "updated description");
+
+    // 3. Providing explicit null clears description to null in DB and response
+    let (status, cleared) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/device-groups/{group_id}"),
+        Some(json!({ "description": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        cleared["data"]["description"].is_null(),
+        "expected cleared description to be null, got {}",
+        cleared["data"]["description"]
+    );
+
+    let (status, fetched) = send_json(
+        &app.router,
+        Method::GET,
+        &format!("/device-groups/{group_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fetched["data"]["group"]["description"].is_null());
+}

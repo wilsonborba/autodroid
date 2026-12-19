@@ -8,6 +8,7 @@ use regex::Regex;
 use tokio::sync::broadcast;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
@@ -226,9 +227,6 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        if *event.metadata().level() == Level::DEBUG && !self.development {
-            return Ok(());
-        }
         let level = if *event.metadata().level() == Level::WARN {
             "WARNING"
         } else {
@@ -304,16 +302,29 @@ impl<'a> MakeWriter<'a> for LogWriter {
     }
 }
 
+pub fn default_log_filter(is_development: bool) -> &'static str {
+    if is_development { "debug" } else { "info" }
+}
+
+pub fn build_env_filter_from(raw_rust_log: Option<&str>, is_development: bool) -> EnvFilter {
+    let fallback = default_log_filter(is_development);
+    match raw_rust_log.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => EnvFilter::try_new(spec).unwrap_or_else(|_| EnvFilter::new(fallback)),
+        None => EnvFilter::new(fallback),
+    }
+}
+
+pub fn build_env_filter(is_development: bool) -> EnvFilter {
+    let raw = std::env::var("RUST_LOG").ok();
+    build_env_filter_from(raw.as_deref(), is_development)
+}
+
 pub fn init(settings: &Settings, hub: LogHub) {
-    let max_level = if settings.is_development() {
-        Level::DEBUG
-    } else {
-        Level::INFO
-    };
+    let env_filter = build_env_filter(settings.is_development());
 
     let _ = tracing_subscriber::fmt()
         .with_ansi(false)
-        .with_max_level(max_level)
+        .with_env_filter(env_filter)
         .event_format(LineFormat {
             app: settings.service.service_name().to_owned(),
             development: settings.is_development(),

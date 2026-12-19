@@ -4021,21 +4021,47 @@ impl QueueService {
         &self,
         stale_before: DateTime<Utc>,
     ) -> Result<Vec<String>, QueueError> {
-        let stale_s = fmt_ts(stale_before);
         let orphan_ids: Vec<String> = match &self.db {
             DbPool::Sqlite(pool) => {
-                sqlx::query_scalar(
-                    "SELECT id FROM runs WHERE status = 'running' \
-                     AND COALESCE(heartbeat_at, claimed_at, updated_at) <= ?",
+                let rows = sqlx::query(
+                    "SELECT id, heartbeat_at, updated_at, started_at, claimed_at, created_at \
+                     FROM runs WHERE status = 'running'",
                 )
-                .bind(&stale_s)
                 .fetch_all(pool)
-                .await?
+                .await?;
+
+                let mut ids = Vec::new();
+                for row in rows {
+                    let id: String = row.try_get("id")?;
+                    let heartbeat_at: Option<String> = row.try_get("heartbeat_at")?;
+                    let is_orphan = match heartbeat_at.as_deref().and_then(parse_ts) {
+                        Some(hb) => hb <= stale_before,
+                        None => {
+                            let updated_at: Option<String> = row.try_get("updated_at")?;
+                            let started_at: Option<String> = row.try_get("started_at")?;
+                            let claimed_at: Option<String> = row.try_get("claimed_at")?;
+                            let created_at: Option<String> = row.try_get("created_at")?;
+                            let reference = updated_at
+                                .as_deref()
+                                .and_then(parse_ts)
+                                .or_else(|| started_at.as_deref().and_then(parse_ts))
+                                .or_else(|| claimed_at.as_deref().and_then(parse_ts))
+                                .or_else(|| created_at.as_deref().and_then(parse_ts));
+                            reference.is_some_and(|ts| ts <= stale_before)
+                        }
+                    };
+                    if is_orphan {
+                        ids.push(id);
+                    }
+                }
+                ids
             }
             DbPool::Postgres(pool) => {
                 sqlx::query_scalar(
-                    "SELECT id FROM runs WHERE status = 'running' \
-                     AND COALESCE(heartbeat_at, claimed_at, updated_at) <= $1",
+                    "SELECT id FROM runs WHERE status = 'running' AND ( \
+                        (heartbeat_at IS NOT NULL AND heartbeat_at <= $1) \
+                        OR (heartbeat_at IS NULL AND COALESCE(updated_at, started_at, claimed_at, created_at) <= $1) \
+                     )",
                 )
                 .bind(stale_before)
                 .fetch_all(pool)

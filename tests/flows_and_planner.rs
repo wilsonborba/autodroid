@@ -1081,6 +1081,17 @@ async fn input_validation_branch_and_false_value_plus_cross_app_composition() {
         .expect("false is valid boolean input");
     assert_eq!(ok_res.status, "completed");
     assert_eq!(ok_res.completed_steps.len(), 1);
+    let recorded_hb: Option<String> =
+        sqlx::query_scalar("SELECT heartbeat_at FROM runs WHERE id = ?")
+            .bind(&ok_res.run_id)
+            .fetch_one(db.as_sqlite().expect("sqlite pool"))
+            .await
+            .expect("query heartbeat_at");
+    assert!(
+        recorded_hb.is_some(),
+        "insert_run_record must populate initial heartbeat_at for run {}",
+        ok_res.run_id
+    );
 
     // 3. Cross-app composition failing on step 3 preserves completed steps 1 & 2 under one run_id
     let spy_partial = SpyDeviceDriver {

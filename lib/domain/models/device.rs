@@ -215,8 +215,12 @@ pub struct CreateDeviceGroupRequest {
 pub struct UpdateDeviceGroupRequest {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::domain::models::deserialize_double_option"
+    )]
+    pub description: Option<Option<String>>,
     #[serde(default)]
     pub is_active: Option<bool>,
 }

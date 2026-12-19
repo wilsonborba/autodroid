@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use sqlx::Row;
 use thiserror::Error;
@@ -2741,13 +2741,13 @@ impl FlowService {
     ) -> Result<(), FlowError> {
         match &self.db {
             DbPool::Sqlite(pool) => {
-                let ts = now.to_rfc3339();
+                let ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
                 sqlx::query(
                     r#"
                     INSERT INTO runs (
                         id, user_uuid_id, flow_id, device_id, status, trigger_source,
-                        planner_version, scorer_version, started_at, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'running', 'api', ?, ?, ?, ?, ?)
+                        planner_version, scorer_version, started_at, heartbeat_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'running', 'api', ?, ?, ?, ?, ?, ?)
                     "#,
                 )
                 .bind(run_id)
@@ -2756,6 +2756,7 @@ impl FlowService {
                 .bind(device_id)
                 .bind(planner_version)
                 .bind(scorer_version)
+                .bind(&ts)
                 .bind(&ts)
                 .bind(&ts)
                 .bind(&ts)
@@ -2767,8 +2768,8 @@ impl FlowService {
                     r#"
                     INSERT INTO runs (
                         id, user_uuid_id, flow_id, device_id, status, trigger_source,
-                        planner_version, scorer_version, started_at, created_at, updated_at
-                    ) VALUES ($1, $2, $3, $4, 'running', 'api', $5, $6, $7, $8, $9)
+                        planner_version, scorer_version, started_at, heartbeat_at, created_at, updated_at
+                    ) VALUES ($1, $2, $3, $4, 'running', 'api', $5, $6, $7, $8, $9, $10)
                     "#,
                 )
                 .bind(run_id)
@@ -2777,6 +2778,7 @@ impl FlowService {
                 .bind(device_id)
                 .bind(planner_version)
                 .bind(scorer_version)
+                .bind(now)
                 .bind(now)
                 .bind(now)
                 .bind(now)
@@ -2797,18 +2799,20 @@ impl FlowService {
     ) -> Result<(), FlowError> {
         match &self.db {
             DbPool::Sqlite(pool) => {
+                let ts = now.to_rfc3339_opts(SecondsFormat::Millis, true);
                 sqlx::query(
                     r#"
                     UPDATE runs
                     SET current_app = ?, current_child_flow_id = ?,
-                        current_step_order = ?, updated_at = ?
+                        current_step_order = ?, heartbeat_at = ?, updated_at = ?
                     WHERE id = ?
                     "#,
                 )
                 .bind(current_app_package)
                 .bind(current_child_flow_id)
                 .bind(current_step_order.map(|v| v as i64))
-                .bind(now.to_rfc3339())
+                .bind(&ts)
+                .bind(&ts)
                 .bind(run_id)
                 .execute(pool)
                 .await?;
@@ -2818,13 +2822,14 @@ impl FlowService {
                     r#"
                     UPDATE runs
                     SET current_app = $1, current_child_flow_id = $2,
-                        current_step_order = $3, updated_at = $4
-                    WHERE id = $5
+                        current_step_order = $3, heartbeat_at = $4, updated_at = $5
+                    WHERE id = $6
                     "#,
                 )
                 .bind(current_app_package)
                 .bind(current_child_flow_id)
                 .bind(current_step_order)
+                .bind(now)
                 .bind(now)
                 .bind(run_id)
                 .execute(pool)
