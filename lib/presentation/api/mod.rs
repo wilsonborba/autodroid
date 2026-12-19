@@ -1,5 +1,6 @@
 pub mod cloud_routes;
 pub mod device_routes;
+pub mod engine_cloud_routes;
 pub mod engine_routes;
 pub mod flow_routes;
 pub mod queue_routes;
