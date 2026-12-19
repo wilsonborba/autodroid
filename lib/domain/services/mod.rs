@@ -1,9 +1,11 @@
+pub mod cloud;
 pub mod devices;
 pub mod flows;
 pub mod planner;
 pub mod queue;
 pub mod recording;
 
+pub use cloud::{CloudService, CloudServiceError, LocalCloudService};
 pub use flows::{
     BoxFuture, DeviceDriver, DriverActionAck, DriverError, FlowError, FlowService,
     MissingInputDetail, ScriptedDeviceDriver, validate_flow_inputs, wait_for_expected_screen,

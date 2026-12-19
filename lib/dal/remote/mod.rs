@@ -1,3 +1,6 @@
+pub mod cloud_client;
+pub use cloud_client::{CloudClient, CloudClientError, normalize_cloud_base_url};
+
 use std::time::Duration;
 
 use thiserror::Error;

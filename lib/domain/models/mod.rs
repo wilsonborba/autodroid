@@ -1,7 +1,9 @@
+pub mod cloud;
 pub mod device;
 pub mod flow;
 pub mod queue;
 
+pub use cloud::*;
 pub use flow::*;
 use serde::{Deserialize, Serialize};
 
