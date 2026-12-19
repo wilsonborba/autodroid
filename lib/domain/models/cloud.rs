@@ -71,7 +71,7 @@ pub struct CloudDeviceGroupReport {
     pub is_active: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CloudRunReport {
     pub run_id: String,
     pub flow_id: Option<String>,
@@ -81,6 +81,12 @@ pub struct CloudRunReport {
     pub progress_percent: i32,
     #[serde(default)]
     pub summary: Value,
+    #[serde(default)]
+    pub progress: Option<Value>,
+    #[serde(default)]
+    pub steps: Option<Vec<Value>>,
+    #[serde(default)]
+    pub events: Option<Vec<Value>>,
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
 }
@@ -112,6 +118,28 @@ pub struct CloudStatsReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CloudEngineCatalog {
+    #[serde(default)]
+    pub emulators: Value,
+    #[serde(default)]
+    pub host_capacity: Value,
+    #[serde(default)]
+    pub queue_settings: Value,
+    #[serde(default)]
+    pub flows: Vec<Value>,
+    #[serde(default)]
+    pub steps: Vec<Value>,
+    #[serde(default)]
+    pub screens: Vec<Value>,
+    #[serde(default)]
+    pub transitions: Vec<Value>,
+    #[serde(default)]
+    pub observations: Vec<Value>,
+    #[serde(default)]
+    pub input_sets: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CloudHeartbeatRequest {
     pub hostname: Option<String>,
     pub engine_version: Option<String>,
@@ -123,6 +151,7 @@ pub struct CloudHeartbeatRequest {
     pub runs: Option<Vec<CloudRunReport>>,
     pub decisions: Option<Vec<CloudDecisionReport>>,
     pub stats: Option<CloudStatsReport>,
+    pub catalog: Option<CloudEngineCatalog>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -219,10 +248,11 @@ pub struct CreateDeviceGroupRequest {
     pub is_active: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdateDeviceGroupRequest {
     pub name: Option<String>,
-    pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub description: Option<Option<String>>,
     pub is_active: Option<bool>,
 }
 
@@ -247,14 +277,37 @@ pub struct DeviceGroupDeleteResponse {
     pub command: CloudCommandView,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct CreateRunRequest {
     pub run_id: Option<String>,
     pub flow_id: Option<String>,
+    pub input_set_id: Option<String>,
     pub device_id: Option<String>,
     pub device_group_id: Option<String>,
+    #[serde(default)]
+    pub target_device_ids: Vec<String>,
+    #[serde(default)]
+    pub target_group_ids: Vec<String>,
+    pub allocation_mode: Option<Value>,
     pub priority: Option<i64>,
     pub input_payload: Option<Value>,
+    pub auto_continue_after_disconnect: Option<bool>,
+    pub account_check: Option<Value>,
+    pub decision_wait_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudPauseRunRequest {
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CloudResumeRunRequest {
+    pub observed_screen: Option<Value>,
+    pub observed_account_id: Option<String>,
+    pub observed_handle: Option<String>,
+    pub acknowledge_unknown_outcome: Option<bool>,
+    pub target_gone: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -313,6 +366,15 @@ pub struct CloudEngineDecisionView {
 pub struct AnswerDecisionRequest {
     pub selected_option: String,
     pub resolution_payload: Option<Value>,
+    pub answer_note: Option<String>,
+    pub observed_screen: Option<Value>,
+    pub target_gone: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CloudCommandAcceptedResponse {
+    pub engine_id: String,
+    pub command: CloudCommandView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -337,6 +399,7 @@ pub struct LocalCloudEnrollRequest {
     pub capabilities: Option<Value>,
     pub engine_token: Option<String>,
     pub session_cookie: Option<String>,
+    pub csrf_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -388,4 +451,11 @@ impl fmt::Debug for LocalCloudCredentials {
 
 fn default_true() -> bool {
     true
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
 }

@@ -117,6 +117,7 @@ impl CloudClient {
         base_url: &str,
         user_uuid_id: Option<&str>,
         session_cookie: Option<&str>,
+        csrf_token: Option<&str>,
         req: &EnrollEngineRequest,
     ) -> Result<EnrollEngineResponse, CloudClientError> {
         let url = build_url(base_url, "/me/engines/enroll")?;
@@ -124,8 +125,17 @@ impl CloudClient {
         if let Some(uuid) = user_uuid_id.map(str::trim).filter(|v| !v.is_empty()) {
             builder = builder.header(X_UUID_HEADER, uuid);
         }
-        if let Some(cookie) = session_cookie.map(str::trim).filter(|v| !v.is_empty()) {
+        let clean_cookie = session_cookie.map(str::trim).filter(|v| !v.is_empty());
+        if let Some(cookie) = clean_cookie {
             builder = builder.header("cookie", cookie);
+        }
+        let resolved_csrf = csrf_token
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| clean_cookie.and_then(extract_csrf_from_cookie));
+        if let Some(csrf) = resolved_csrf {
+            builder = builder.header("X-CSRF-Token", csrf);
         }
         self.execute(builder, false).await
     }
@@ -258,6 +268,22 @@ impl CloudClient {
             message: text,
         })
     }
+}
+
+pub fn extract_csrf_from_cookie(cookie_header: &str) -> Option<String> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        let Some((name, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("csrf") {
+            let clean_val = val.trim();
+            if !clean_val.is_empty() {
+                return Some(clean_val.to_owned());
+            }
+        }
+    }
+    None
 }
 
 pub fn normalize_cloud_base_url(raw: &str) -> Result<String, CloudClientError> {

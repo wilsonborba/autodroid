@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use url::Url;
@@ -12,6 +12,7 @@ pub const DEFAULT_CLOUD_HOST: &str = "127.0.0.1";
 pub const DEFAULT_CLOUD_PORT: u16 = 8113;
 pub const DEFAULT_ENGINE_SQLITE_PATH: &str = "var/autodroid_engine.db";
 pub const DEFAULT_CLOUD_SQLITE_PATH: &str = "var/autodroid_cloud.db";
+pub const DEFAULT_CLOUD_API_URL: &str = "https://api.asodya.com/apps/autodroid/v1";
 
 const PG_REQUIRED_SPLIT_VARS: [&str; 5] =
     ["DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME"];
@@ -211,7 +212,7 @@ pub enum SettingsError {
     InvalidCouchDbUrl { reason: &'static str },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Settings {
     pub service: ServiceKind,
     pub host: String,
@@ -219,13 +220,55 @@ pub struct Settings {
     pub environment: String,
     pub storage: StorageConfig,
     pub couchdb: Option<CouchDbConfig>,
+    pub adb_path: Option<String>,
+    pub cloud_base_url: String,
+    cloud_enrollment_token: Option<String>,
+    local_token: Option<String>,
+}
+
+impl fmt::Debug for Settings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Settings")
+            .field("service", &self.service)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("environment", &self.environment)
+            .field("storage", &self.storage)
+            .field("couchdb", &self.couchdb)
+            .field("adb_path", &self.adb_path)
+            .field("cloud_base_url", &self.cloud_base_url)
+            .field(
+                "cloud_enrollment_token",
+                &self.cloud_enrollment_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "local_token",
+                &self.local_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 impl Settings {
     pub fn from_env(service: ServiceKind) -> Result<Self, SettingsError> {
         let _ = dotenvy::dotenv();
         let map: HashMap<String, String> = std::env::vars().collect();
-        Self::from_map(service, &map)
+        let config_path = resolve_engine_conf_path(service, &map);
+        Self::from_env_with_config(service, &map, config_path.as_deref())
+    }
+
+    pub fn from_env_with_config(
+        service: ServiceKind,
+        env: &HashMap<String, String>,
+        config_path: Option<&Path>,
+    ) -> Result<Self, SettingsError> {
+        let mut merged = env.clone();
+        if service == ServiceKind::Engine
+            && let Some(path) = config_path
+        {
+            load_engine_conf_into_map(path, &mut merged);
+        }
+        Self::from_map(service, &merged)
     }
 
     pub fn from_map(
@@ -243,6 +286,11 @@ impl Settings {
 
         let storage = resolve_storage(service, env)?;
         let couchdb = resolve_couchdb(env)?;
+        let adb_path = get_non_empty(env, "AUTODROID_ADB_PATH");
+        let cloud_base_url = get_non_empty(env, "AUTODROID_CLOUD_URL")
+            .unwrap_or_else(|| DEFAULT_CLOUD_API_URL.to_owned());
+        let cloud_enrollment_token = get_non_empty(env, "AUTODROID_CLOUD_ENROLLMENT_TOKEN");
+        let local_token = get_non_empty(env, "AUTODROID_LOCAL_TOKEN");
 
         Ok(Self {
             service,
@@ -251,7 +299,19 @@ impl Settings {
             environment,
             storage,
             couchdb,
+            adb_path,
+            cloud_base_url,
+            cloud_enrollment_token,
+            local_token,
         })
+    }
+
+    pub fn cloud_enrollment_token(&self) -> Option<&str> {
+        self.cloud_enrollment_token.as_deref()
+    }
+
+    pub fn local_token(&self) -> Option<&str> {
+        self.local_token.as_deref()
     }
 
     pub fn is_development(&self) -> bool {
@@ -275,7 +335,78 @@ impl Settings {
         {
             secrets.push(couch.password().to_owned());
         }
+        if let Some(token) = &self.cloud_enrollment_token
+            && !token.is_empty()
+        {
+            secrets.push(token.clone());
+        }
+        if let Some(token) = &self.local_token
+            && !token.is_empty()
+        {
+            secrets.push(token.clone());
+        }
         secrets
+    }
+}
+
+fn resolve_engine_conf_path(
+    service: ServiceKind,
+    env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    if service != ServiceKind::Engine {
+        return None;
+    }
+    if let Some(explicit) = get_non_empty(env, "AUTODROID_CONFIG_PATH") {
+        let path = PathBuf::from(explicit);
+        return path.is_file().then_some(path);
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(xdg) = get_non_empty(env, "XDG_CONFIG_HOME") {
+        candidates.push(PathBuf::from(xdg).join("autodroid").join("engine.conf"));
+    }
+    if let Some(home) = get_non_empty(env, "HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join(".config")
+                .join("autodroid")
+                .join("engine.conf"),
+        );
+    }
+    candidates.push(PathBuf::from("/etc/autodroid/engine.conf"));
+    candidates.push(PathBuf::from("engine.conf"));
+
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn load_engine_conf_into_map(path: &Path, env: &mut HashMap<String, String>) {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key_raw, val_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        let val = val_raw.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        // Only apply non-secret runtime defaults when explicit env vars are unset.
+        let target_env_key = match key {
+            "host" => "HOST",
+            "port" => "PORT",
+            "adb_path" => "AUTODROID_ADB_PATH",
+            "cloud_base_url" => "AUTODROID_CLOUD_URL",
+            _ => continue,
+        };
+        if get_non_empty(env, target_env_key).is_none() {
+            env.insert(target_env_key.to_owned(), val.to_owned());
+        }
     }
 }
 
