@@ -1,4 +1,5 @@
 pub mod devices;
+pub mod queue;
 
 use serde_json::{Value, json};
 

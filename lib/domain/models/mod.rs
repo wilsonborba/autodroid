@@ -1,4 +1,5 @@
 pub mod device;
+pub mod queue;
 
 use serde::{Deserialize, Serialize};
 

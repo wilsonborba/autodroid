@@ -1,6 +1,7 @@
 pub mod cloud_routes;
 pub mod device_routes;
 pub mod engine_routes;
+pub mod queue_routes;
 pub mod schemas;
 
 use std::convert::Infallible;
