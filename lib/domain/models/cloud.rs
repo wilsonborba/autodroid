@@ -251,7 +251,10 @@ pub struct CreateDeviceGroupRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct UpdateDeviceGroupRequest {
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[serde(
+        default,
+        deserialize_with = "crate::domain::models::deserialize_double_option"
+    )]
     pub description: Option<Option<String>>,
     pub is_active: Option<bool>,
 }
@@ -451,11 +454,4 @@ impl fmt::Debug for LocalCloudCredentials {
 
 fn default_true() -> bool {
     true
-}
-
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<String>::deserialize(deserializer)?))
 }

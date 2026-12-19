@@ -1204,8 +1204,10 @@ impl DeviceService {
             }
             group.name = trimmed.to_owned();
         }
-        if let Some(description) = &req.description {
-            group.description = Some(description.clone());
+        match &req.description {
+            None => {}
+            Some(None) => group.description = None,
+            Some(Some(description)) => group.description = Some(description.clone()),
         }
         if let Some(is_active) = req.is_active {
             group.is_active = is_active;

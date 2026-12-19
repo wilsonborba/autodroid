@@ -8,7 +8,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::core::logs;
-use crate::dal::DbPool;
 use crate::dal::local::adb::{WifiConnectRequest, WifiPairRequest};
 use crate::dal::remote::CloudClient;
 use crate::domain::models::device::{
@@ -669,26 +668,6 @@ fn map_planner_err(err: PlannerError) -> CommandExecutionOutcome {
     CommandExecutionOutcome::failed(code, err.to_string())
 }
 
-async fn clear_group_description_in_db(db: &DbPool, group_id: &str) -> Result<(), String> {
-    match db {
-        DbPool::Sqlite(pool) => {
-            sqlx::query("UPDATE device_groups SET description = NULL WHERE id = ?")
-                .bind(group_id)
-                .execute(pool)
-                .await
-                .map_err(|err| err.to_string())?;
-        }
-        DbPool::Postgres(pool) => {
-            sqlx::query("UPDATE device_groups SET description = NULL WHERE id = $1")
-                .bind(group_id)
-                .execute(pool)
-                .await
-                .map_err(|err| err.to_string())?;
-        }
-    }
-    Ok(())
-}
-
 fn required_str<'a>(payload: &'a Value, key: &str) -> Result<&'a str, CommandExecutionOutcome> {
     payload
         .get(key)
@@ -765,19 +744,9 @@ impl RemoteCommandHandler for EngineRemoteCommandHandler {
                             }
                         };
                     match self.devices.update_device_group(group_id, &req).await {
-                        Ok(mut group) => {
-                            if payload.get("description") == Some(&Value::Null) {
-                                if let Err(err) =
-                                    clear_group_description_in_db(self.devices.db(), group_id).await
-                                {
-                                    return CommandExecutionOutcome::failed("database_error", err);
-                                }
-                                group.description = None;
-                            }
-                            CommandExecutionOutcome::succeeded(
-                                serde_json::to_value(group).unwrap_or_else(|_| json!({})),
-                            )
-                        }
+                        Ok(group) => CommandExecutionOutcome::succeeded(
+                            serde_json::to_value(group).unwrap_or_else(|_| json!({})),
+                        ),
                         Err(err) => map_device_err(err),
                     }
                 }
