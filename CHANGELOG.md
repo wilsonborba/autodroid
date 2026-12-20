@@ -1,6 +1,22 @@
 # Changelog
 
 
+## v2.2.1 - 2026-12-20
+
+
+### Bug Fixes
+
+- Resolve canonical AVD home in order: ANDROID_AVD_HOME, $AUTODROID_HOME/avd, $HOME/.local/share/autodroid/avd, $HOME/.android/avd (#96)
+
+- Stop all running managed emulators cleanly on engine SIGTERM/SIGINT before database close (#96)
+
+- Track true emulator activity from runs, action_observations, and transport connection transitions instead of discovery-refreshed last_seen_at so idle release works (#96)
+
+- Throttle dispatcher maintenance and skip host_capacity() adb probes when the run queue is empty, with 1s idle poll backoff (#96)
+
+- Update install.sh, install-autodroid-engine-service.sh (TimeoutStopSec=45, KillMode=control-group), and .env.example (#96)
+
+
 ## v2.2.0 - 2026-12-19
 
 
