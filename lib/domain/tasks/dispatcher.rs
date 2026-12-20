@@ -1562,6 +1562,7 @@ pub struct DispatcherTask {
     config: DispatcherConfig,
     active_workers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     last_discovery: Arc<Mutex<Option<Instant>>>,
+    last_maintenance: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DispatcherTask {
@@ -1574,6 +1575,7 @@ impl DispatcherTask {
             config,
             active_workers: Arc::new(Mutex::new(HashMap::new())),
             last_discovery: Arc::new(Mutex::new(None)),
+            last_maintenance: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1590,6 +1592,7 @@ impl DispatcherTask {
             config,
             active_workers: Arc::new(Mutex::new(HashMap::new())),
             last_discovery: Arc::new(Mutex::new(None)),
+            last_maintenance: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1612,6 +1615,10 @@ impl DispatcherTask {
     }
 
     pub async fn run_once(&self) {
+        let _ = self.run_once_inner().await;
+    }
+
+    async fn run_once_inner(&self) -> bool {
         self.reap_finished_workers();
 
         if self.config.auto_discover {
@@ -1632,41 +1639,29 @@ impl DispatcherTask {
             }
         }
 
-        let now = Utc::now();
-        if let Err(err) = self.dispatcher.release_expired_reservations(now).await {
-            logs::warning(
-                "tasks.dispatcher",
-                &format!("Failed to release expired reservations: {err}"),
-            );
-        }
-        if let Err(err) = self.devices.release_idle_emulators(now).await {
-            logs::warning(
-                "tasks.dispatcher",
-                &format!("Failed to release idle emulators: {err}"),
-            );
+        let maintenance_due =
+            self.last_maintenance.lock().ok().is_none_or(|g| {
+                g.is_none_or(|t| t.elapsed() >= self.config.discovery_interval)
+            });
+        if maintenance_due {
+            let now = Utc::now();
+            if let Err(err) = self.dispatcher.release_expired_reservations(now).await {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to release expired reservations: {err}"),
+                );
+            }
+            if let Err(err) = self.devices.release_idle_emulators(now).await {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to release idle emulators: {err}"),
+                );
+            }
+            if let Ok(mut guard) = self.last_maintenance.lock() {
+                *guard = Some(Instant::now());
+            }
         }
 
-        let policy = match self.devices.get_allocation_policy().await {
-            Ok(p) => p,
-            Err(err) => {
-                logs::warning(
-                    "tasks.dispatcher",
-                    &format!("Failed to load allocation policy: {err}"),
-                );
-                return;
-            }
-        };
-        let capacity = self.devices.host_capacity().await.ok();
-        let devices = match self.devices.list_devices().await {
-            Ok(list) => list,
-            Err(err) => {
-                logs::warning(
-                    "tasks.dispatcher",
-                    &format!("Failed to list devices for dispatch: {err}"),
-                );
-                return;
-            }
-        };
         let queued_runs = self
             .dispatcher
             .queue()
@@ -1679,9 +1674,37 @@ impl DispatcherTask {
             .await
             .unwrap_or_default();
 
+        let has_active_workers = self
+            .active_workers
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+
         if queued_runs.is_empty() {
-            return;
+            return has_active_workers;
         }
+
+        let policy = match self.devices.get_allocation_policy().await {
+            Ok(p) => p,
+            Err(err) => {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to load allocation policy: {err}"),
+                );
+                return true;
+            }
+        };
+        let capacity = self.devices.host_capacity().await.ok();
+        let devices = match self.devices.list_devices().await {
+            Ok(list) => list,
+            Err(err) => {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to list devices for dispatch: {err}"),
+                );
+                return true;
+            }
+        };
 
         let policy_selected: HashSet<&str> = policy
             .selected_device_ids
@@ -1789,6 +1812,8 @@ impl DispatcherTask {
                 map.insert(dev_id, handle);
             }
         }
+
+        true
     }
 
     pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
@@ -1815,10 +1840,15 @@ impl DispatcherTask {
                     break;
                 }
 
-                self.run_once().await;
+                let active_or_queued = self.run_once_inner().await;
+                let sleep_duration = if active_or_queued {
+                    self.config.poll_interval
+                } else {
+                    self.config.poll_interval.max(Duration::from_secs(1))
+                };
 
                 tokio::select! {
-                    _ = tokio::time::sleep(self.config.poll_interval) => {}
+                    _ = tokio::time::sleep(sleep_duration) => {}
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;
