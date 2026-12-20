@@ -201,6 +201,8 @@ ${CONFIG_ENV_LINE:+$CONFIG_ENV_LINE
 ExecStart=$BIN_PATH
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=45
+KillMode=control-group
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=autodroid-engine

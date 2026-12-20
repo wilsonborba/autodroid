@@ -739,6 +739,7 @@ write_config_and_env() {
     if [[ "$DRY_RUN" == true ]]; then
         log_info "[dry-run] Would write non-secret config to $CONFIG_FILE"
         log_info "[dry-run]   install_dir=$INSTALL_DIR"
+        log_info "[dry-run]   avd_home=$INSTALL_DIR/avd"
         log_info "[dry-run]   config_dir=$CONFIG_DIR"
         log_info "[dry-run]   env_file=$ENV_FILE"
         log_info "[dry-run]   service_user=$SERVICE_USER"
@@ -752,7 +753,7 @@ write_config_and_env() {
         return 0
     fi
 
-    mkdir -p "$INSTALL_DIR/var" "$CONFIG_DIR" "$(dirname "$ENV_FILE")"
+    mkdir -p "$INSTALL_DIR/var" "$INSTALL_DIR/avd" "$CONFIG_DIR" "$(dirname "$ENV_FILE")"
 
     local tmp_conf
     tmp_conf="$(mktemp "$CONFIG_DIR/.engine.conf.XXXXXX")"
@@ -760,6 +761,7 @@ write_config_and_env() {
 # AutoDroid v2 non-secret runtime configuration.
 # Store secrets and tokens strictly in the .env file (mode 0600).
 install_dir=$INSTALL_DIR
+avd_home=$INSTALL_DIR/avd
 config_dir=$CONFIG_DIR
 env_file=$ENV_FILE
 service_user=$SERVICE_USER
