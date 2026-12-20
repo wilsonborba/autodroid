@@ -1474,6 +1474,9 @@ impl EmulatorManager for NoopEmulatorManager {
         let avd = name.to_owned();
         Box::pin(async move { Err(EmulatorError::NotFound { name: avd }) })
     }
+    fn stop_all_running_avds(&self) -> BoxFuture<'_, Vec<EmulatorStopResult>> {
+        Box::pin(async { Vec::new() })
+    }
 }
 
 const SEARCH_RESULTS_XML: &str = r#"<hierarchy rotation="0">

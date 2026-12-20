@@ -166,6 +166,7 @@ struct MockEmulator {
     avds: Arc<Mutex<Vec<AvdInfo>>>,
     started: Arc<Mutex<Vec<String>>>,
     stopped: Arc<Mutex<Vec<String>>>,
+    host_capacity_calls: Arc<Mutex<usize>>,
 }
 
 impl EmulatorManager for MockEmulator {
@@ -175,6 +176,7 @@ impl EmulatorManager for MockEmulator {
     }
 
     fn host_capacity(&self) -> BoxFuture<'_, Result<HostCapacity, EmulatorError>> {
+        *self.host_capacity_calls.lock().expect("lock") += 1;
         Box::pin(async {
             Ok(HostCapacity {
                 cpu_percent: 18.0,
@@ -217,6 +219,26 @@ impl EmulatorManager for MockEmulator {
                 stopped: true,
                 message: "stopped".to_owned(),
             })
+        })
+    }
+
+    fn stop_all_running_avds(&self) -> BoxFuture<'_, Vec<EmulatorStopResult>> {
+        let running: Vec<String> = self
+            .avds
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|a| a.is_running)
+            .map(|a| a.name.clone())
+            .collect();
+        Box::pin(async move {
+            let mut results = Vec::new();
+            for name in running {
+                if let Ok(res) = self.stop_avd(&name).await {
+                    results.push(res);
+                }
+            }
+            results
         })
     }
 }
@@ -1032,5 +1054,40 @@ async fn discover_devices_marks_vanished_offline_and_idle_emulator_protected_dur
         "emulator must NOT be stopped during waiting_for_decision"
     );
     assert!(emu.stopped.lock().expect("lock").is_empty());
+    db.close().await;
+}
+
+#[tokio::test]
+async fn dispatcher_run_once_skips_host_capacity_when_queue_is_empty() {
+    let (_temp, db, _adb, emu, devices, queue, _state) = setup_env().await;
+
+    let dispatcher = DispatcherTask::new(
+        devices,
+        queue.clone(),
+        DispatcherConfig {
+            auto_discover: false,
+            ..Default::default()
+        },
+    );
+
+    dispatcher.run_once().await;
+    assert_eq!(
+        *emu.host_capacity_calls.lock().expect("lock"),
+        0,
+        "host_capacity must not be called when queue is empty"
+    );
+
+    let _run = queue
+        .submit_run(SubmitRunRequest::default(), None)
+        .await
+        .expect("submit queued run");
+
+    dispatcher.run_once().await;
+    dispatcher.wait_active_workers().await;
+    assert_eq!(
+        *emu.host_capacity_calls.lock().expect("lock"),
+        1,
+        "host_capacity should be called when queued runs exist"
+    );
     db.close().await;
 }

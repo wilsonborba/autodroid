@@ -257,6 +257,17 @@ impl EmulatorManager for FakeEmulatorManager {
             })
         })
     }
+
+    fn stop_all_running_avds(&self) -> BoxFuture<'_, Vec<EmulatorStopResult>> {
+        Box::pin(async move {
+            vec![EmulatorStopResult {
+                avd_name: "Pixel_API_34".to_owned(),
+                serial: Some("emulator-5554".to_owned()),
+                stopped: true,
+                message: "fake emulator stopped".to_owned(),
+            }]
+        })
+    }
 }
 
 struct RunningServer {
