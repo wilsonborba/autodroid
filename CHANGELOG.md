@@ -1,6 +1,32 @@
 # Changelog
 
 
+## v2.3.0 - 2026-12-21
+
+
+### Features
+
+- Make type_text reliable on long strings (12-char bounded chunks with 120ms spacing) and non-ASCII text via ADB Keyboard IME (`ADB_INPUT_B64`), returning a clear error instead of corrupting characters when `com.android.adbkeyboard` is absent (#97)
+
+- Add `clear_text` (Ctrl+A + Delete), `keycombination`, and `push_file` (with strict path validation and optional media scan) actions (#97)
+
+
+## v2.2.1 - 2026-12-20
+
+
+### Bug Fixes
+
+- Resolve canonical AVD home in order: ANDROID_AVD_HOME, $AUTODROID_HOME/avd, $HOME/.local/share/autodroid/avd, $HOME/.android/avd (#96)
+
+- Stop all running managed emulators cleanly on engine SIGTERM/SIGINT before database close (#96)
+
+- Track true emulator activity from runs, action_observations, and transport connection transitions instead of discovery-refreshed last_seen_at so idle release works (#96)
+
+- Throttle dispatcher maintenance and skip host_capacity() adb probes when the run queue is empty, with 1s idle poll backoff (#96)
+
+- Update install.sh, install-autodroid-engine-service.sh (TimeoutStopSec=45, KillMode=control-group), and .env.example (#96)
+
+
 ## v2.2.0 - 2026-12-19
 
 

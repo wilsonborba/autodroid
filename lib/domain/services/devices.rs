@@ -1402,6 +1402,30 @@ impl DeviceService {
         Ok(self.emulator.stop_avd(avd_name).await?)
     }
 
+    pub async fn shutdown_managed_emulators(&self) -> Vec<EmulatorStopResult> {
+        let results = self.emulator.stop_all_running_avds().await;
+        for result in &results {
+            if result.stopped {
+                logs::info(
+                    "devices.shutdown",
+                    &format!(
+                        "Stopped managed emulator '{}': {}",
+                        result.avd_name, result.message
+                    ),
+                );
+            } else {
+                logs::warning(
+                    "devices.shutdown",
+                    &format!(
+                        "Failed to stop managed emulator '{}': {}",
+                        result.avd_name, result.message
+                    ),
+                );
+            }
+        }
+        results
+    }
+
     pub async fn release_idle_emulators(
         &self,
         now: DateTime<Utc>,
@@ -1420,23 +1444,32 @@ impl DeviceService {
             let Some(avd_name) = device.avd_name.as_deref() else {
                 continue;
             };
-            let Some(last_seen_raw) = device.last_seen_at.as_deref() else {
-                continue;
-            };
-            let Ok(last_seen) = DateTime::parse_from_rfc3339(last_seen_raw) else {
-                continue;
-            };
-            let idle_seconds = now
-                .signed_duration_since(last_seen.with_timezone(&Utc))
-                .num_seconds();
-            if idle_seconds < policy.idle_emulator_release_seconds {
-                continue;
-            }
             let has_active_run = match &self.db {
                 DbPool::Sqlite(pool) => sqlite_device_has_active_run(pool, &device.id).await?,
                 DbPool::Postgres(pool) => pg_device_has_active_run(pool, &device.id).await?,
             };
             if has_active_run {
+                continue;
+            }
+            let db_activity = match &self.db {
+                DbPool::Sqlite(pool) => sqlite_device_latest_activity(pool, &device.id).await?,
+                DbPool::Postgres(pool) => pg_device_latest_activity(pool, &device.id).await?,
+            };
+            let transport_activity = device
+                .transports
+                .iter()
+                .filter_map(|t| t.last_connected_at.as_deref().and_then(parse_ts_utc))
+                .max();
+            let last_activity = [db_activity, transport_activity]
+                .into_iter()
+                .flatten()
+                .max()
+                .or_else(|| parse_ts_utc(&device.created_at));
+            let Some(last_activity) = last_activity else {
+                continue;
+            };
+            let idle_seconds = now.signed_duration_since(last_activity).num_seconds();
+            if idle_seconds < policy.idle_emulator_release_seconds {
                 continue;
             }
             if let Ok(stopped) = self.emulator.stop_avd(avd_name).await {
@@ -1558,7 +1591,9 @@ fn is_interactive_action(action: &AdbAction) -> bool {
             | AdbAction::Swipe { .. }
             | AdbAction::Drag { .. }
             | AdbAction::TypeText { .. }
+            | AdbAction::ClearText
             | AdbAction::Keyevent { .. }
+            | AdbAction::Keycombination { .. }
             | AdbAction::Back
             | AdbAction::Home
             | AdbAction::Recents
@@ -1654,6 +1689,12 @@ fn bool_to_i64(value: bool) -> i64 {
 
 fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn parse_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn map_unique_error(err: sqlx::Error, msg: String) -> DeviceServiceError {
@@ -1804,24 +1845,33 @@ async fn sqlite_upsert_discovered(
     now: DateTime<Utc>,
 ) -> Result<UpsertOutcome, DeviceServiceError> {
     let now_str = fmt_ts(now);
-    let existing_transport: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, device_id FROM device_transports WHERE transport_type = ? AND endpoint = ?",
+    let existing_transport: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, device_id, state FROM device_transports WHERE transport_type = ? AND endpoint = ?",
     )
     .bind(item.transport_type.as_str())
     .bind(&item.endpoint)
     .fetch_optional(pool)
     .await?;
 
-    if let Some((transport_id, device_id)) = existing_transport {
-        sqlx::query(
-            "UPDATE device_transports SET state = ?, last_connected_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(item.auth_state.as_str())
-        .bind(&now_str)
-        .bind(&now_str)
-        .bind(&transport_id)
-        .execute(pool)
-        .await?;
+    if let Some((transport_id, device_id, prev_state)) = existing_transport {
+        if prev_state != item.auth_state.as_str() && item.auth_state.is_authorized() {
+            sqlx::query(
+                "UPDATE device_transports SET state = ?, last_connected_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(item.auth_state.as_str())
+            .bind(&now_str)
+            .bind(&now_str)
+            .bind(&transport_id)
+            .execute(pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE device_transports SET state = ?, updated_at = ? WHERE id = ?")
+                .bind(item.auth_state.as_str())
+                .bind(&now_str)
+                .bind(&transport_id)
+                .execute(pool)
+                .await?;
+        }
 
         if let Some(probe) = probe {
             let hw = normalize_id(probe.hardware_serial.as_deref());
@@ -2290,6 +2340,30 @@ async fn sqlite_device_has_active_run(
     Ok(count > 0)
 }
 
+async fn sqlite_device_latest_activity(
+    pool: &SqlitePool,
+    device_id: &str,
+) -> Result<Option<DateTime<Utc>>, DeviceServiceError> {
+    let run_timestamps: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(finished_at, updated_at, created_at) FROM runs WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_all(pool)
+    .await?;
+
+    let obs_timestamps: Vec<String> =
+        sqlx::query_scalar("SELECT observed_at FROM action_observations WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_all(pool)
+            .await?;
+
+    Ok(run_timestamps
+        .iter()
+        .chain(obs_timestamps.iter())
+        .filter_map(|raw| parse_ts_utc(raw))
+        .max())
+}
+
 // =========================================================================
 // PostgreSQL repository helpers
 // =========================================================================
@@ -2436,24 +2510,33 @@ async fn pg_upsert_discovered(
     user_uuid_id: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<UpsertOutcome, DeviceServiceError> {
-    let existing_transport: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, device_id FROM device_transports WHERE transport_type = $1 AND endpoint = $2",
+    let existing_transport: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, device_id, state FROM device_transports WHERE transport_type = $1 AND endpoint = $2",
     )
     .bind(item.transport_type.as_str())
     .bind(&item.endpoint)
     .fetch_optional(pool)
     .await?;
 
-    if let Some((transport_id, device_id)) = existing_transport {
-        sqlx::query(
-            "UPDATE device_transports SET state = $1, last_connected_at = $2, updated_at = $3 WHERE id = $4",
-        )
-        .bind(item.auth_state.as_str())
-        .bind(now)
-        .bind(now)
-        .bind(&transport_id)
-        .execute(pool)
-        .await?;
+    if let Some((transport_id, device_id, prev_state)) = existing_transport {
+        if prev_state != item.auth_state.as_str() && item.auth_state.is_authorized() {
+            sqlx::query(
+                "UPDATE device_transports SET state = $1, last_connected_at = $2, updated_at = $3 WHERE id = $4",
+            )
+            .bind(item.auth_state.as_str())
+            .bind(now)
+            .bind(now)
+            .bind(&transport_id)
+            .execute(pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE device_transports SET state = $1, updated_at = $2 WHERE id = $3")
+                .bind(item.auth_state.as_str())
+                .bind(now)
+                .bind(&transport_id)
+                .execute(pool)
+                .await?;
+        }
 
         if let Some(probe) = probe {
             let hw = normalize_id(probe.hardware_serial.as_deref());
@@ -2933,9 +3016,49 @@ async fn pg_device_has_active_run(
     Ok(count > 0)
 }
 
+async fn pg_device_latest_activity(
+    pool: &PgPool,
+    device_id: &str,
+) -> Result<Option<DateTime<Utc>>, DeviceServiceError> {
+    let latest_run: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT MAX(COALESCE(finished_at, updated_at, created_at)) FROM runs WHERE device_id = $1",
+    )
+    .bind(device_id)
+    .fetch_one(pool)
+    .await?;
+
+    let latest_obs: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT MAX(observed_at) FROM action_observations WHERE device_id = $1",
+    )
+    .bind(device_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok([latest_run, latest_obs].into_iter().flatten().max())
+}
+
 fn unique_serial_for_insert(existing_devices: &[Device], candidate: &str) -> String {
     if !existing_devices.iter().any(|d| d.serial == candidate) {
         return candidate.to_owned();
     }
     format!("{candidate}_{}", Uuid::new_v4().simple())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_interactive_action;
+    use crate::dal::local::adb::AdbAction;
+
+    #[test]
+    fn interactive_classification_for_new_actions() {
+        assert!(is_interactive_action(&AdbAction::ClearText));
+        assert!(is_interactive_action(&AdbAction::Keycombination {
+            keycodes: vec!["113".to_owned(), "29".to_owned()],
+        }));
+        assert!(!is_interactive_action(&AdbAction::PushFile {
+            local_path: "/tmp/a.jpg".to_owned(),
+            remote_path: "/sdcard/Download/a.jpg".to_owned(),
+            scan_media: None,
+        }));
+    }
 }

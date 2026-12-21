@@ -160,6 +160,8 @@ fn install_reuses_existing_usable_adb_and_writes_non_secret_config() {
 
     let conf_path = config_dir.join("engine.conf");
     let conf = fs::read_to_string(&conf_path).expect("read engine.conf");
+    assert!(install_dir.join("avd").is_dir());
+    assert!(conf.contains(&format!("avd_home={}", install_dir.join("avd").display())));
     assert!(conf.contains(&format!("adb_path={}", fake_adb.display())));
     assert!(conf.contains("adb_managed=false"));
     assert!(conf.contains("adb_wifi_pairing=true"));
@@ -484,6 +486,8 @@ fn service_scripts_and_package_release_dry_runs_match_contracts() {
     assert!(engine_text.contains("Environment=HOST=0.0.0.0"));
     assert!(engine_text.contains("Environment=PORT=7777"));
     assert!(engine_text.contains("User=main-server"));
+    assert!(engine_text.contains("TimeoutStopSec=45"));
+    assert!(engine_text.contains("KillMode=control-group"));
     assert!(engine_text.contains("autodroid-engine"));
     assert!(!engine_text.contains(".env.cloud"));
 
