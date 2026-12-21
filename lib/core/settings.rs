@@ -181,6 +181,9 @@ impl StorageConfig {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SettingsError {
+    #[error("AUTODROID_BROWSER_ENABLED must be true or false.")]
+    InvalidBrowserEnabled,
+
     #[error(
         "Invalid port value in environment variable {var}: expected a valid TCP port (1 to 65535)"
     )]
@@ -214,6 +217,7 @@ pub enum SettingsError {
 
 #[derive(Debug, Clone)]
 pub struct BrowserConfig {
+    pub enabled: bool,
     pub profile_root: PathBuf,
     pub upload_root: PathBuf,
     pub executable: Option<PathBuf>,
@@ -222,6 +226,7 @@ pub struct BrowserConfig {
 impl Default for BrowserConfig {
     fn default() -> Self {
         Self {
+            enabled: false,
             profile_root: PathBuf::from("var/browser-profiles"),
             upload_root: PathBuf::from("var/browser-uploads"),
             executable: None,
@@ -230,9 +235,15 @@ impl Default for BrowserConfig {
 }
 
 impl BrowserConfig {
-    fn from_map(env: &HashMap<String, String>) -> Self {
+    fn from_map(env: &HashMap<String, String>) -> Result<Self, SettingsError> {
         let defaults = Self::default();
-        Self {
+        let enabled = get_non_empty(env, "AUTODROID_BROWSER_ENABLED")
+            .map(|value| value.parse::<bool>())
+            .transpose()
+            .map_err(|_| SettingsError::InvalidBrowserEnabled)?
+            .unwrap_or(defaults.enabled);
+        Ok(Self {
+            enabled,
             profile_root: get_non_empty(env, "AUTODROID_BROWSER_PROFILE_ROOT")
                 .map(PathBuf::from)
                 .unwrap_or(defaults.profile_root),
@@ -240,7 +251,7 @@ impl BrowserConfig {
                 .map(PathBuf::from)
                 .unwrap_or(defaults.upload_root),
             executable: get_non_empty(env, "AUTODROID_BROWSER_EXECUTABLE").map(PathBuf::from),
-        }
+        })
     }
 }
 
@@ -333,7 +344,11 @@ impl Settings {
             storage,
             couchdb,
             adb_path,
-            browser: BrowserConfig::from_map(env),
+            browser: if service == ServiceKind::Engine {
+                BrowserConfig::from_map(env)?
+            } else {
+                BrowserConfig::default()
+            },
             cloud_base_url,
             cloud_enrollment_token,
             local_token,
@@ -436,6 +451,7 @@ fn load_engine_conf_into_map(path: &Path, env: &mut HashMap<String, String>) {
             "port" => "PORT",
             "adb_path" => "AUTODROID_ADB_PATH",
             "cloud_base_url" => "AUTODROID_CLOUD_URL",
+            "browser_enabled" => "AUTODROID_BROWSER_ENABLED",
             "browser_profile_root" => "AUTODROID_BROWSER_PROFILE_ROOT",
             "browser_upload_root" => "AUTODROID_BROWSER_UPLOAD_ROOT",
             "browser_executable" => "AUTODROID_BROWSER_EXECUTABLE",
