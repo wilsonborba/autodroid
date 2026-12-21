@@ -14,12 +14,13 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::core::logs::Redactor;
 use crate::core::response::{ApiError, ApiResponse};
 use crate::domain::models::queue::{
-    AnswerDecisionRequest, AnswerDecisionResult, CancelRunRequest, CreateDecisionRequest,
-    CreateInputSetRequest, DeleteRunQuery, FeedbackSubmission, InputSet, ListDecisionsQuery,
-    ListInputSetsQuery, ListRunsQuery, PauseNotice, PauseRunRequest, PendingDecision,
-    QueueControlState, QueueStatusOverview, QueueStopRequest, ReprioritizeRequest,
-    ResumeRunRequest, ResumeRunResult, Run, RunDetail, RunEvent, RunProgress, RunStep,
-    SubmitFeedbackRequest, SubmitRunRequest, UpdateInputSetRequest, UpdateQueueSettingsRequest,
+    AnswerDecisionRequest, AnswerDecisionResult, CancelRunRequest, CompleteExternalRun,
+    CreateDecisionRequest, CreateExternalRun, CreateInputSetRequest, DeleteRunQuery, ExternalEvent,
+    FeedbackSubmission, InputSet, ListDecisionsQuery, ListInputSetsQuery, ListRunsQuery,
+    PauseNotice, PauseRunRequest, PendingDecision, QueueControlState, QueueStatusOverview,
+    QueueStopRequest, ReprioritizeRequest, ResumeRunRequest, ResumeRunResult, Run, RunDetail,
+    RunEvent, RunProgress, RunStep, SubmitFeedbackRequest, SubmitRunRequest, UpdateInputSetRequest,
+    UpdateQueueSettingsRequest,
 };
 use crate::domain::services::queue::{QueueError, QueueService};
 use crate::presentation::api::AppState;
@@ -31,7 +32,7 @@ fn queue_service(state: &AppState) -> QueueService {
         .with_events(state.queue_events.clone())
 }
 
-fn extract_user_uuid(headers: &HeaderMap) -> Option<String> {
+pub(super) fn extract_user_uuid(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-uuid")
         .and_then(|v| v.to_str().ok())
@@ -40,7 +41,7 @@ fn extract_user_uuid(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn map_err(err: QueueError) -> ApiError {
+pub(crate) fn map_err(err: QueueError) -> ApiError {
     match err {
         QueueError::BadRequest {
             code,
@@ -81,6 +82,15 @@ fn map_err(err: QueueError) -> ApiError {
         }
     }
 }
+
+pub fn external_routes() -> Router<AppState> {
+    Router::new()
+        .route("/runs/external", post(create_external_run))
+        .route("/runs/{id}/complete", post(complete_external_run))
+        .route("/runs/{id}/events", post(external_event))
+}
+
+type Peer = Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -216,21 +226,34 @@ async fn submit_run_handler(
 }
 
 async fn list_runs_handler(
+    headers: HeaderMap,
+    peer: Peer,
     State(state): State<AppState>,
     Query(query): Query<ListRunsQuery>,
 ) -> Result<ApiResponse<Vec<Run>>, ApiError> {
-    let data = queue_service(&state)
-        .list_runs(query)
-        .await
+    let queue = queue_service(&state);
+    let data =
+        if super::authorize_local_engine(&state, &headers, peer.as_ref().map(|p| &p.0), true)
+            .is_ok()
+        {
+            queue
+                .list_runs_for(query, extract_user_uuid(&headers).as_deref())
+                .await
+        } else {
+            queue.list_runs(query).await
+        }
         .map_err(map_err)?;
     Ok(ApiResponse::ok("runs_retrieved", "Runs retrieved.", data))
 }
 
 async fn get_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Peer,
     Path(id): Path<String>,
 ) -> Result<ApiResponse<RunDetail>, ApiError> {
-    let data = queue_service(&state)
+    let data = readable_queue(&state, &headers, peer, &id)
+        .await?
         .get_run_detail(&id)
         .await
         .map_err(map_err)?;
@@ -239,11 +262,13 @@ async fn get_run_handler(
 
 async fn delete_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<DeleteRunQuery>,
 ) -> Result<ApiResponse<serde_json::Value>, ApiError> {
     let force = query.force.unwrap_or(false);
-    queue_service(&state)
+    mutable_queue(&state, &headers, &id)
+        .await?
         .delete_run(&id, force)
         .await
         .map_err(map_err)?;
@@ -256,9 +281,12 @@ async fn delete_run_handler(
 
 async fn get_run_progress_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Peer,
     Path(id): Path<String>,
 ) -> Result<ApiResponse<RunProgress>, ApiError> {
-    let data = queue_service(&state)
+    let data = readable_queue(&state, &headers, peer, &id)
+        .await?
         .get_run_progress(&id)
         .await
         .map_err(map_err)?;
@@ -271,9 +299,12 @@ async fn get_run_progress_handler(
 
 async fn get_run_steps_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Peer,
     Path(id): Path<String>,
 ) -> Result<ApiResponse<Vec<RunStep>>, ApiError> {
-    let data = queue_service(&state)
+    let data = readable_queue(&state, &headers, peer, &id)
+        .await?
         .get_run_steps(&id)
         .await
         .map_err(map_err)?;
@@ -286,9 +317,12 @@ async fn get_run_steps_handler(
 
 async fn get_run_events_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Peer,
     Path(id): Path<String>,
 ) -> Result<ApiResponse<Vec<RunEvent>>, ApiError> {
-    let data = queue_service(&state)
+    let data = readable_queue(&state, &headers, peer, &id)
+        .await?
         .get_run_events(&id)
         .await
         .map_err(map_err)?;
@@ -301,11 +335,13 @@ async fn get_run_events_handler(
 
 async fn pause_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<PauseRunRequest>>,
 ) -> Result<ApiResponse<Run>, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let data = queue_service(&state)
+    let data = mutable_queue(&state, &headers, &id)
+        .await?
         .request_pause(&id, req)
         .await
         .map_err(map_err)?;
@@ -319,11 +355,13 @@ async fn pause_run_handler(
 
 async fn resume_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<ResumeRunRequest>>,
 ) -> Result<ApiResponse<ResumeRunResult>, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let data = queue_service(&state)
+    let data = mutable_queue(&state, &headers, &id)
+        .await?
         .resume_run(&id, req)
         .await
         .map_err(map_err)?;
@@ -336,11 +374,13 @@ async fn resume_run_handler(
 
 async fn cancel_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<CancelRunRequest>>,
 ) -> Result<ApiResponse<Run>, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let data = queue_service(&state)
+    let data = mutable_queue(&state, &headers, &id)
+        .await?
         .cancel_run(&id, req.reason)
         .await
         .map_err(map_err)?;
@@ -353,11 +393,13 @@ async fn cancel_run_handler(
 
 async fn force_stop_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<CancelRunRequest>>,
 ) -> Result<ApiResponse<Run>, ApiError> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let data = queue_service(&state)
+    let data = mutable_queue(&state, &headers, &id)
+        .await?
         .force_stop_run(&id, req.reason)
         .await
         .map_err(map_err)?;
@@ -370,10 +412,12 @@ async fn force_stop_run_handler(
 
 async fn reprioritize_run_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<ReprioritizeRequest>,
 ) -> Result<ApiResponse<Run>, ApiError> {
-    let data = queue_service(&state)
+    let data = mutable_queue(&state, &headers, &id)
+        .await?
         .reprioritize_run(&id, req.priority)
         .await
         .map_err(map_err)?;
@@ -404,6 +448,7 @@ struct SignInPauseData {
 
 async fn sign_in_pause_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     body: Option<Json<SignInPauseRequest>>,
 ) -> Result<ApiResponse<SignInPauseData>, ApiError> {
@@ -414,7 +459,8 @@ async fn sign_in_pause_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("sign_in_required");
-    let (run, pause_notice) = queue_service(&state)
+    let (run, pause_notice) = mutable_queue(&state, &headers, &id)
+        .await?
         .pause_for_sign_in(&id, reason, req.observed_screen.as_ref())
         .await
         .map_err(map_err)?;
@@ -467,7 +513,8 @@ async fn create_decision_handler(
     Json(req): Json<CreateDecisionRequest>,
 ) -> Result<ApiResponse<CreatedDecisionData>, ApiError> {
     let user_uuid = extract_user_uuid(&headers);
-    let (run, decision, pause_notice) = queue_service(&state)
+    let (run, decision, pause_notice) = mutable_queue(&state, &headers, &id)
+        .await?
         .pause_for_decision(&id, req, user_uuid)
         .await
         .map_err(map_err)?;
@@ -519,7 +566,8 @@ async fn answer_decision_handler(
     Json(req): Json<AnswerDecisionRequest>,
 ) -> Result<ApiResponse<AnswerDecisionResult>, ApiError> {
     let user_uuid = extract_user_uuid(&headers);
-    let data = queue_service(&state)
+    let data = mutable_queue(&state, &headers, &run_id)
+        .await?
         .answer_decision(&run_id, &decision_id, req, user_uuid)
         .await
         .map_err(map_err)?;
@@ -644,5 +692,95 @@ async fn list_feedback_handler(
         "feedback_retrieved",
         "Feedback submissions retrieved.",
         data,
+    ))
+}
+
+async fn readable_queue(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Peer,
+    id: &str,
+) -> Result<QueueService, ApiError> {
+    let queue = queue_service(state);
+    let run = queue.get_run(id).await.map_err(map_err)?;
+    if run.is_external {
+        super::authorize_local_engine(state, headers, peer.as_ref().map(|p| &p.0), true)?;
+        if run.user_uuid_id != extract_user_uuid(headers) {
+            return Err(ApiError::not_found("run_not_found", "Run not found."));
+        }
+    }
+    Ok(queue)
+}
+
+async fn mutable_queue(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<QueueService, ApiError> {
+    let queue = queue_service(state);
+    queue
+        .authorize_run(id, extract_user_uuid(headers).as_deref(), true)
+        .await
+        .map_err(map_err)?;
+    Ok(queue)
+}
+
+#[derive(serde::Serialize)]
+struct CreatedExternalRun {
+    run_id: String,
+    #[serde(flatten)]
+    run: Run,
+}
+
+async fn create_external_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateExternalRun>,
+) -> Result<ApiResponse<CreatedExternalRun>, ApiError> {
+    let run = queue_service(&state)
+        .create_external_run(extract_user_uuid(&headers).as_deref(), req)
+        .await
+        .map_err(map_err)?;
+    Ok(ApiResponse::created(
+        "external_run_created",
+        "External run started.",
+        CreatedExternalRun {
+            run_id: run.id.clone(),
+            run,
+        },
+    ))
+}
+
+async fn external_event(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ExternalEvent>,
+) -> Result<ApiResponse<RunEvent>, ApiError> {
+    let event = queue_service(&state)
+        .external_event(&id, extract_user_uuid(&headers).as_deref(), req)
+        .await
+        .map_err(map_err)?;
+    Ok(ApiResponse::ok(
+        "external_event_recorded",
+        "External event recorded.",
+        event,
+    ))
+}
+
+async fn complete_external_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<CompleteExternalRun>,
+) -> Result<ApiResponse<Run>, ApiError> {
+    let run = queue_service(&state)
+        .complete_external_run(&id, extract_user_uuid(&headers).as_deref(), req)
+        .await
+        .map_err(map_err)?;
+    Ok(ApiResponse::ok(
+        "external_run_finished",
+        "External run closed.",
+        run,
     ))
 }
