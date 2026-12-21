@@ -1,6 +1,16 @@
 # Changelog
 
 
+## v2.3.0 - 2026-12-21
+
+
+### Features
+
+- Make type_text reliable on long strings (12-char bounded chunks with 120ms spacing) and non-ASCII text via ADB Keyboard IME (`ADB_INPUT_B64`), returning a clear error instead of corrupting characters when `com.android.adbkeyboard` is absent (#97)
+
+- Add `clear_text` (Ctrl+A + Delete), `keycombination`, and `push_file` (with strict path validation and optional media scan) actions (#97)
+
+
 ## v2.2.1 - 2026-12-20
 
 

@@ -1591,7 +1591,9 @@ fn is_interactive_action(action: &AdbAction) -> bool {
             | AdbAction::Swipe { .. }
             | AdbAction::Drag { .. }
             | AdbAction::TypeText { .. }
+            | AdbAction::ClearText
             | AdbAction::Keyevent { .. }
+            | AdbAction::Keycombination { .. }
             | AdbAction::Back
             | AdbAction::Home
             | AdbAction::Recents
@@ -3040,4 +3042,23 @@ fn unique_serial_for_insert(existing_devices: &[Device], candidate: &str) -> Str
         return candidate.to_owned();
     }
     format!("{candidate}_{}", Uuid::new_v4().simple())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_interactive_action;
+    use crate::dal::local::adb::AdbAction;
+
+    #[test]
+    fn interactive_classification_for_new_actions() {
+        assert!(is_interactive_action(&AdbAction::ClearText));
+        assert!(is_interactive_action(&AdbAction::Keycombination {
+            keycodes: vec!["113".to_owned(), "29".to_owned()],
+        }));
+        assert!(!is_interactive_action(&AdbAction::PushFile {
+            local_path: "/tmp/a.jpg".to_owned(),
+            remote_path: "/sdcard/Download/a.jpg".to_owned(),
+            scan_media: None,
+        }));
+    }
 }
