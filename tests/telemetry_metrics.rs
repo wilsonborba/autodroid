@@ -38,6 +38,25 @@ async fn telemetry_metrics_use_observed_durations_and_isolate_owners() {
                 .bind(if failed {Some("timeout")}else{None}).execute(pool).await.unwrap();
         }
     }
+    // Observation ingestion predates the external-run contract. A shared run ID
+    // alone cannot authorize export, even if a foreign observation knows the ID.
+    for (id, owner) in [
+        ("unlinked", None),
+        ("foreign", Some("other")),
+        ("linked", None),
+    ] {
+        sqlx::query("INSERT INTO action_observations (id,user_uuid_id,run_id,package_name,action_type,outcome_kind,observed_at,created_at)
+             VALUES (?,?,'anonymous','demo','click','success','2026-08-01T00:00:00Z','2026-08-01T00:00:00Z')")
+            .bind(id).bind(owner).execute(pool).await.unwrap();
+    }
+    for (step, observation) in [("anonymous-01", "linked"), ("anonymous-02", "foreign")] {
+        sqlx::query("UPDATE run_steps SET output_json=? WHERE id=?")
+            .bind(json!({"observation_id":observation}).to_string())
+            .bind(step)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
     let telemetry = Telemetry::new(db, Redactor::from_settings(&settings));
     let mut f = Filters::default();
     let summary = telemetry.summary(&f, Some("owner")).await.unwrap();
@@ -63,15 +82,88 @@ async fn telemetry_metrics_use_observed_durations_and_isolate_owners() {
         telemetry.summary(&f, Some("owner")).await.unwrap()["groups"],
         json!([])
     );
+    let equal_bounds = Filters {
+        since: Some("2026-08-01T07:00:00+07:00".parse().unwrap()),
+        until: Some("2026-08-01T00:00:00Z".parse().unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(
+        telemetry
+            .summary(&equal_bounds, Some("owner"))
+            .await
+            .unwrap()["groups"][0]["total_count"],
+        20
+    );
     let lines = telemetry
         .export(&Filters::default(), None)
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert_eq!(lines.len(), 21);
+    assert_eq!(lines.len(), 22);
     for line in lines {
         let row: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(row["data"]["run_id"], "anonymous");
+        if row["type"] == "observation" {
+            assert_eq!(row["data"]["id"], "linked");
+        }
         assert!(!line.contains("should-not-export"));
+    }
+}
+
+#[tokio::test]
+async fn telemetry_owner_header_alone_cannot_authorize_remote_or_browser_requests() {
+    use autodroid::{
+        core::logs::LogHub,
+        dal::RemoteClients,
+        domain::SystemService,
+        presentation::api::{AppState, build_router},
+    };
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+    let temp = tempfile::tempdir().unwrap();
+    let settings = Settings::from_map(
+        ServiceKind::Engine,
+        &HashMap::from([(
+            "AUTODROID_SQLITE_PATH".into(),
+            temp.path().join("local.db").display().to_string(),
+        )]),
+    )
+    .unwrap();
+    assert!(!settings.browser.enabled);
+    let db = DbPool::connect(&settings).await.unwrap();
+    let app = build_router(AppState::new(
+        SystemService::new(settings, db, RemoteClients::default()),
+        LogHub::new(),
+    ));
+    for (peer, origin) in [
+        (None, None),
+        (Some("198.51.100.11:3456"), None),
+        (Some("127.0.0.1:4321"), Some("https://example.test")),
+    ] {
+        let mut request = Request::get("/telemetry/actions").header("x-uuid", "a-user");
+        if let Some(peer) = peer {
+            request = request.extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        }
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let result = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                result.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
+            "Unexpected status {} for peer {peer:?} origin {origin:?}",
+            result.status()
+        );
     }
 }
