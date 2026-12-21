@@ -3,6 +3,7 @@ use std::time::Instant;
 use autodroid::dal::local::browser::{BrowserAdapter, BrowserError};
 use axum::{
     Router,
+    http::{HeaderMap, header},
     response::{Html, Redirect},
     routing::get,
 };
@@ -26,7 +27,13 @@ async fn browser_profile_runs_a_cross_origin_application() {
     let site = serve(Router::new()
         .route("/form", get(|| async { Html(FORM) }))
         .route("/gate", get(|| async { Html("<title>Verification</title><label>Code <input autocomplete='one-time-code'></label>") }))
-        .route("/remember", get(|| async { Html("<title>Visit</title><script>document.title=localStorage.visited?'Returning visitor':'First visit';localStorage.visited='yes'</script>") }))
+        .route("/remember", get(|headers: HeaderMap| async move {
+            let returning = headers.get(header::COOKIE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|cookies| cookies.split(';').any(|cookie| cookie.trim() == "test_session=fixture"));
+            let page = if returning { "<title>Returning visitor</title>" } else { "<title>First visit</title>" };
+            ([(header::SET_COOKIE,"test_session=fixture; HttpOnly; Path=/; Max-Age=300; SameSite=Strict")], Html(page))
+        }))
     ).await;
     let destination = format!("{site}/form");
     let entry = serve(Router::new().route(
@@ -53,9 +60,25 @@ async fn browser_profile_runs_a_cross_origin_application() {
     assert_eq!(ready.screen.package_name, site);
     assert!(ready.screen.elements.iter().any(|e| e.editable));
     let exact = "  São Paulo ภาษาไทย 𠀋 e\u{301}  ";
+    assert!(matches!(
+        browser
+            .execute(
+                id,
+                "fill_text",
+                &field,
+                &json!({"text":"Wrong origin", "expected_origin":entry})
+            )
+            .await,
+        Err(BrowserError::Gate(screen)) if screen.metadata["reason"]=="origin_changed"
+    ));
     let fill_start = Instant::now();
     browser
-        .execute(id, "fill_text", &field, &json!({"text":exact}))
+        .execute(
+            id,
+            "fill_text",
+            &field,
+            &json!({"text":exact,"expected_origin":site}),
+        )
         .await
         .unwrap();
     eprintln!(
@@ -182,4 +205,37 @@ async fn browser_profile_runs_a_cross_origin_application() {
     ));
     browser.stop(id).await.unwrap();
     eprintln!("Browser fixture elapsed: {:?}", start.elapsed());
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn required_screening_choice_is_returned_to_the_caller() {
+    let question = "Work permit?";
+    let html = "<title>Applicant screening</title><form><fieldset><legend>Work permit?</legend>
+        <label><input type=radio name=permit required>Yes</label>
+        <label><input type=radio name=permit>No</label></fieldset><button>Submit</button></form>";
+    let site = serve(Router::new().route("/", get(move || async move { Html(html) }))).await;
+    let root = tempdir().unwrap();
+    let browser = BrowserAdapter::new(
+        root.path().join("profiles"),
+        root.path().join("uploads"),
+        None,
+    );
+    let id = "screening-question";
+    browser
+        .execute(id, "navigate", &Value::Null, &json!({"url":site}))
+        .await
+        .unwrap();
+    let result = browser
+        .execute(id, "click_text", &json!({"text":"Submit"}), &Value::Null)
+        .await;
+    match result {
+        Err(BrowserError::Gate(screen)) => {
+            assert_eq!(screen.metadata["gate"], "waiting_for_decision");
+            assert_eq!(screen.metadata["question"], question);
+            assert_eq!(screen.metadata["options"], json!(["Yes", "No"]));
+        }
+        other => panic!("Expected a human screening decision, got {other:?}"),
+    }
+    browser.stop(id).await.unwrap();
 }

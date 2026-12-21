@@ -2213,3 +2213,88 @@ async fn assert_browser_queue_gate(scenario: BrowserGateScenario) {
     .await;
     assert!(status.is_success());
 }
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_flow_continues_on_the_declared_origin_after_redirect() {
+    use axum::{
+        response::{Html, Redirect},
+        routing::get,
+    };
+    let app = setup_devices(true).await;
+    let landing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let landing_origin = format!("http://{}", landing.local_addr().unwrap());
+    let entry_origin = format!("http://{}", entry.local_addr().unwrap());
+    let router = axum::Router::new().route(
+        "/form",
+        get(|| async { Html(include_str!("fixtures/browser_external_flow.html")) }),
+    );
+    tokio::spawn(async move { axum::serve(landing, router).await.unwrap() });
+    let target_url = format!("{landing_origin}/form");
+    let router = axum::Router::new()
+        .route("/", get(|| async { Html("<title>Board</title>") }))
+        .route(
+            "/vacancy",
+            get(move || async move { Redirect::temporary(&target_url) }),
+        );
+    tokio::spawn(async move { axum::serve(entry, router).await.unwrap() });
+    let (_, profile) = send_json(
+        &app.router,
+        Method::POST,
+        "/devices/browser-profiles",
+        Some(json!({"display_name":"Fixture flow"})),
+    )
+    .await;
+    let id = profile["data"]["id"].as_str().unwrap();
+    let exact = "  São Paulo ภาษาไทย 𠀋  ";
+    let (status,flow) = send_json(&app.router,Method::POST,"/flows",Some(json!({
+        "name":"Open external form","package_name":entry_origin,
+        "steps":[
+            {"name":"Open listing","action_type":"navigate","params":{"url":format!("{entry_origin}/vacancy")}},
+            {"name":"Fill external application","action_type":"fill_text","selector":{"css":"#name"},
+             "params":{"expected_origin":landing_origin,"text":exact}},
+            {"name":"Continue on external site","action_type":"click_selector","selector":{"css":"#done"},
+             "params":{"expected_origin":landing_origin}}
+        ]
+    }))).await;
+    assert!(status.is_success(), "{flow}");
+    let flow_id = flow["data"]["id"].as_str().unwrap();
+    let (_, result) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/flows/{flow_id}/execute"),
+        Some(json!({"device_id":id})),
+    )
+    .await;
+    assert_eq!(result["data"]["status"], "completed", "{result}");
+    let (_, snapshot) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/browser-actions"),
+        Some(json!({"action_type":"dump_dom"})),
+    )
+    .await;
+    assert_eq!(snapshot["data"]["screen"]["package_name"], landing_origin);
+    assert!(
+        snapshot["data"]["screen"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["text"] == json!(exact).to_string())
+    );
+    let (status,decision) = send_json(&app.router,Method::POST,&format!("/devices/{id}/browser-actions"),Some(json!({"action_type":"click_selector","selector":{"css":"#submit-screening"},"params":{"expected_origin":landing_origin}}))).await;
+    assert!(status.is_success(), "{decision}");
+    assert_eq!(decision["message"]["code"], "waiting_for_decision");
+    let metadata = &decision["data"]["screen"]["metadata"];
+    assert_eq!(metadata["question"], "Work permit?");
+    assert_eq!(metadata["options"], json!(["Yes", "No"]));
+    let (status, _) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/stop-browser"),
+        None,
+    )
+    .await;
+    assert!(status.is_success());
+}
