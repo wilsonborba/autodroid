@@ -220,7 +220,7 @@ impl BrowserAdapter {
                     _ => "",
                 };
                 session
-                    .interact(action_type, field(selector, key)?, argument)
+                    .interact(action_type, field(selector, key)?, argument, before)
                     .await?;
             }
             _ => return Err(BrowserError::Invalid("unsupported browser action")),

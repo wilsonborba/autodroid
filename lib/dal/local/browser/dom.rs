@@ -15,10 +15,22 @@ const OBSERVE: &str = r#"() => {
     const shows = query => Array.from(document.querySelectorAll(query)).some(visible);
     const captcha = /verify (that )?you('re| are) (a )?human|i.m not a robot|complete the captcha|two.factor authentication|enter (the |your )?verification code/i;
     let gate = null;
+    let prompt = {};
     if (shows('input[type=password],input[autocomplete=one-time-code],iframe[src*="captcha" i],iframe[title*="captcha" i],iframe[src*="challenges.cloudflare.com"]')) {
         gate = 'waiting_for_sign_in';
-    } else if (shows('dialog[open],[role=dialog],[role=alertdialog],[data-autodroid-decision]')) {
-        gate = 'waiting_for_decision';
+    } else {
+        const dialog = Array.from(document.querySelectorAll(
+            'dialog[open],[role=dialog],[role=alertdialog],[data-autodroid-decision]'
+        )).find(visible);
+        if (dialog) {
+            gate = 'waiting_for_decision';
+            const question = labelOf(dialog) || dialog.innerText.trim();
+            const choices = dialog.querySelectorAll('button,[role=button],input[type=submit],[role=option]');
+            const options = Array.from(choices).filter(visible)
+                .filter(el => !el.matches(':disabled,[aria-disabled=true]'))
+                .map(el => (el.innerText || labelOf(el) || el.value || '').trim()).filter(Boolean);
+            prompt = {question:question.slice(0,1024), options};
+        }
     }
     function roleOf(el) {
         const roles = {a:'link', button:'button', textarea:'textbox', select:'combobox', img:'img'};
@@ -61,7 +73,7 @@ const OBSERVE: &str = r#"() => {
         });
     }
     return {package_name:location.origin==='null'?location.protocol+location.pathname:location.origin,
-        title:document.title,activity_name:location.pathname,elements,metadata:{gate}};
+        title:document.title,activity_name:location.pathname,elements,metadata:{gate,...prompt}};
 }"#;
 
 const INTERACT: &str = r#"(action, key, value) => {
@@ -78,6 +90,27 @@ const INTERACT: &str = r#"(action, key, value) => {
         const box=el.getBoundingClientRect();
         const x=box.left+box.width/2, y=box.top+box.height/2;
         if(!el.contains(document.elementFromPoint(x,y))) return false;
+        // Use native constraint state without triggering a submit or validation events.
+        const button = el.closest('button,input[type=submit],input[type=image]');
+        if (button?.form && ['submit','image'].includes(button.type)) {
+            const controls = Array.from(button.form.elements);
+            const field = controls.find(f => f.willValidate && f.validity.valueMissing);
+            if (field) {
+                const label = f => f.labels?.[0]?.innerText?.trim() || f.getAttribute('aria-label');
+                const group = field.closest('fieldset,[role=radiogroup]');
+                const legend = group?.querySelector('legend')?.innerText || group?.getAttribute('aria-label');
+                const question = legend || label(field) || field.placeholder || field.name || 'Required field';
+                let options = [];
+                if (field.type==='radio') {
+                    options = controls.filter(f => f.type==='radio' && f.name===field.name && !f.disabled)
+                        .map(label).filter(Boolean);
+                } else if (field instanceof HTMLSelectElement) {
+                    options = Array.from(field.options).filter(o => !o.matches(':disabled') && o.value)
+                        .map(o => o.label);
+                }
+                return {gate:'waiting_for_decision', question:question.slice(0,1024), options};
+            }
+        }
         el.click();
         return true;
     }
@@ -181,10 +214,15 @@ impl Session {
         action: &str,
         key: &str,
         value: &str,
+        mut screen: ScreenSnapshot,
     ) -> Result<(), BrowserError> {
         let result = self
             .evaluate(INTERACT, json!([action, key, value]), true)
             .await?;
+        if result["gate"] == "waiting_for_decision" {
+            screen.metadata = result;
+            return Err(BrowserError::Gate(Box::new(screen)));
+        }
         if result != true {
             return Err(BrowserError::Invalid(
                 "element missing, ambiguous, blocked or unable to accept value",
