@@ -1,9 +1,10 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 
 use crate::core::logs::Redactor;
 use crate::core::response::{ApiError, ApiResponse};
@@ -383,6 +384,29 @@ async fn record_observation_handler(
     Json(mut payload): Json<ScreenObservation>,
 ) -> Result<ApiResponse<RecordObservationResult>, ApiError> {
     payload.user_uuid_id = extract_user_uuid(&headers);
+    // Only the action executor can attach an observation to an external run.
+    // Existing callers may use an opaque correlation ID without creating a run.
+    if let Some(id) = payload.run_id.as_deref() {
+        use crate::domain::services::queue::{QueueError, QueueService};
+        match QueueService::new(state.system.db().clone())
+            .get_run(id)
+            .await
+        {
+            Ok(run) if run.is_external => {
+                return Err(ApiError::conflict(
+                    "external_action_required",
+                    "Use the device action endpoint to record an external run step.",
+                ));
+            }
+            Ok(_) | Err(QueueError::NotFound { .. }) => {}
+            Err(_) => {
+                return Err(ApiError::internal(
+                    "database_error",
+                    "Could not check the observation run.",
+                ));
+            }
+        }
+    }
     let svc = recording_service(&state);
     let recorded = svc
         .record_observation(&payload)
@@ -397,14 +421,18 @@ async fn record_observation_handler(
 
 async fn list_observations_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     Query(query): Query<ObservationListQuery>,
 ) -> Result<ApiResponse<Vec<ActionObservation>>, ApiError> {
     let svc = recording_service(&state);
     let rows = svc
-        .list_observations(
+        .list_visible_observations(
             query.package_name.as_deref(),
             query.transition_id.as_deref(),
             query.limit.unwrap_or(100),
+            super::authorize_local_engine(&state, &headers, peer.as_deref()).is_ok(),
+            extract_user_uuid(&headers).as_deref(),
         )
         .await
         .map_err(map_recording_error)?;

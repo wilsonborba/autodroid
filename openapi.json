@@ -1,0 +1,1596 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AutoDroid engine — interactive execution and telemetry",
+    "version": "1.0",
+    "description": "Engine API contract for caller-driven runs, device actions and execution telemetry. Browser targets use the local CDP adapter. Caller applications own business data and can join it by run_id."
+  },
+  "paths": {
+    "/runs/external": {
+      "post": {
+        "operationId": "createExternalRun",
+        "summary": "Start a caller-driven run",
+        "description": "Starts immediately. External runs do not enter the work queue.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalRunRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/CreatedRun"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/events": {
+      "post": {
+        "operationId": "appendExternalRunEvent",
+        "summary": "Append a caller milestone",
+        "description": "Use for generic milestones. The caller controls the contents of its event payload.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/RunEvent"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/{run_id}/complete": {
+      "post": {
+        "operationId": "completeExternalRun",
+        "summary": "Finish a caller-driven run",
+        "description": "The run must be owned by the caller. Active steps must finish before completion.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompletionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Run"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/devices/{device_id}/actions": {
+      "post": {
+        "operationId": "executeDeviceAction",
+        "summary": "Execute an Android or browser action",
+        "description": "Omitting run_id retains the original action behavior. CDP targets require browser support enabled in the engine.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/AndroidActionRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BrowserActionRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ActionResult"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/devices/{device_id}/browser-actions": {
+      "post": {
+        "operationId": "executeBrowserAction",
+        "summary": "Execute an action on a Chromium profile",
+        "description": "The browser-specific endpoint uses the same run correlation fields.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "device_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserActionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ActionResult"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/telemetry/actions": {
+      "get": {
+        "operationId": "listTelemetryActions",
+        "summary": "List correlated steps",
+        "description": "Times are inclusive RFC 3339 bounds. Read pages in the returned order.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "run_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flow_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "device_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "platform",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "android",
+                "browser_cdp"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "package_name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "action_type",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "success",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "in": "query",
+            "name": "until",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/ActionPage"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/telemetry/summary": {
+      "get": {
+        "operationId": "summarizeTelemetry",
+        "summary": "Summarize correlated actions",
+        "description": "Groups by platform, package/origin and action type. Success rate is a fraction. Duration percentiles use nearest rank.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "run_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flow_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "device_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "platform",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "android",
+                "browser_cdp"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "package_name",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "action_type",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "success",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "in": "query",
+            "name": "until",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/Summary"
+                    }
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/telemetry/export.ndjson": {
+      "get": {
+        "operationId": "exportTelemetry",
+        "summary": "Stream joinable execution records",
+        "description": "One JSON object per line. Join by run_id and the step or observation reference. Errors before streaming use the JSON envelope.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "run_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flow_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "platform",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "android",
+                "browser_cdp"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "in": "query",
+            "name": "until",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-uuid",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Owner context supplied by the trusted caller. An omitted owner selects local unowned traces."
+          }
+        ],
+        "security": [
+          {
+            "EngineBearer": []
+          },
+          {}
+        ],
+        "responses": {
+          "200": {
+            "description": "NDJSON stream. An empty result has no lines.",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-line-schema": {
+                  "$ref": "#/components/schemas/ExportRecord"
+                },
+                "example": "{\"type\":\"run\",\"data\":{\"run_id\":\"example\",\"status\":\"running\"}}\n"
+              }
+            }
+          },
+          "default": {
+            "description": "Request rejected. The message code and HTTP status identify the error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "$ref": "#/components/schemas/Message"
+                    },
+                    "data": {}
+                  },
+                  "required": [
+                    "message",
+                    "data"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "EngineBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Local engine bearer token. Trusted native loopback callers can use the engine directly."
+      }
+    },
+    "schemas": {
+      "Message": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "details": {}
+        },
+        "required": [
+          "code",
+          "text"
+        ]
+      },
+      "ExternalRunRequest": {
+        "type": "object",
+        "properties": {
+          "trigger_source": {
+            "type": "string",
+            "default": "external"
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "flow_id": {
+            "type": "string"
+          },
+          "input_payload": {},
+          "metadata": {}
+        }
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "flow_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "device_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trigger_source": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "is_external": {
+            "type": "boolean"
+          },
+          "input_payload": {},
+          "metadata": {},
+          "result": {},
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "trigger_source"
+        ]
+      },
+      "CreatedRun": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Run"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "run_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id"
+            ]
+          }
+        ]
+      },
+      "EventRequest": {
+        "type": "object",
+        "properties": {
+          "event_type": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "severity": {
+            "type": "string",
+            "default": "info"
+          },
+          "payload": {},
+          "run_step_id": {
+            "type": "string",
+            "description": "Must belong to this run."
+          }
+        },
+        "required": [
+          "event_type",
+          "message"
+        ]
+      },
+      "RunEvent": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EventRequest"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "required": [
+              "id",
+              "run_id",
+              "created_at"
+            ]
+          }
+        ]
+      },
+      "CompletionRequest": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "failed",
+              "cancelled"
+            ],
+            "default": "completed"
+          },
+          "result": {},
+          "error_code": {
+            "type": "string"
+          },
+          "error_message": {
+            "type": "string"
+          }
+        }
+      },
+      "Snapshot": {
+        "type": "object",
+        "properties": {
+          "package_name": {
+            "type": "string"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "activity_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hierarchy_xml": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "elements": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "metadata": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "package_name"
+        ]
+      },
+      "AndroidActionRequest": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "ID of a running external session owned by the caller."
+          },
+          "step_name": {
+            "type": "string",
+            "description": "Optional logical step label; defaults to the action type."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Caller context for this action."
+          },
+          "redact_input": {
+            "type": "boolean",
+            "default": false,
+            "description": "Suppress sensitive action payload, selector, metadata and UI text before recording. Applies without a run ID too."
+          },
+          "action": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "tap",
+                  "long_press",
+                  "double_tap",
+                  "swipe",
+                  "drag",
+                  "type_text",
+                  "clear_text",
+                  "keyevent",
+                  "keycombination",
+                  "back",
+                  "home",
+                  "recents",
+                  "launch_app",
+                  "stop_app",
+                  "list_apps",
+                  "push_file",
+                  "dump_hierarchy",
+                  "screen_capture"
+                ]
+              }
+            },
+            "required": [
+              "type"
+            ]
+          },
+          "package_name": {
+            "type": "string"
+          },
+          "selector": {},
+          "from_screen": {
+            "$ref": "#/components/schemas/Snapshot"
+          },
+          "to_screen": {
+            "$ref": "#/components/schemas/Snapshot"
+          },
+          "from_screen_id": {
+            "type": "string"
+          },
+          "to_screen_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "BrowserActionRequest": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "ID of a running external session owned by the caller."
+          },
+          "step_name": {
+            "type": "string",
+            "description": "Optional logical step label; defaults to the action type."
+          },
+          "metadata": {
+            "type": "object",
+            "description": "Caller context for this action."
+          },
+          "redact_input": {
+            "type": "boolean",
+            "default": false,
+            "description": "Suppress sensitive action payload, selector, metadata and UI text before recording. Applies without a run ID too."
+          },
+          "action_type": {
+            "type": "string",
+            "enum": [
+              "navigate",
+              "click_selector",
+              "click_text",
+              "fill_text",
+              "select_option",
+              "upload_file",
+              "wait_for_selector",
+              "dump_dom",
+              "screen_capture"
+            ]
+          },
+          "selector": {},
+          "params": {}
+        },
+        "required": [
+          "action_type"
+        ]
+      },
+      "ActionResult": {
+        "type": "object",
+        "properties": {
+          "run_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "observation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "transport_type": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "output": {
+            "type": "object"
+          },
+          "screen": {
+            "$ref": "#/components/schemas/Snapshot"
+          },
+          "gate": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "png_base64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "TelemetryAction": {
+        "type": "object",
+        "properties": {
+          "step_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "flow_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "device_id": {
+            "type": "string"
+          },
+          "step_order": {
+            "type": "integer"
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "action_type": {
+            "type": "string"
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "android",
+              "browser_cdp"
+            ]
+          },
+          "transport_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "package_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "screen_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "from_screen_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to_screen_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snapshot_mode": {
+            "type": "string",
+            "enum": [
+              "full",
+              "caller_supplied",
+              "skipped"
+            ]
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "outcome_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "metadata": {},
+          "success": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "step_id",
+          "run_id",
+          "platform",
+          "action_type",
+          "status"
+        ]
+      },
+      "ActionPage": {
+        "type": "object",
+        "properties": {
+          "actions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TelemetryAction"
+            }
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actions",
+          "limit",
+          "offset"
+        ]
+      },
+      "Group": {
+        "type": "object",
+        "properties": {
+          "platform": {
+            "type": "string",
+            "enum": [
+              "android",
+              "browser_cdp"
+            ]
+          },
+          "package_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "action_type": {
+            "type": "string"
+          },
+          "total_count": {
+            "type": "integer"
+          },
+          "success_rate": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error_breakdown": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "p50_duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "p95_duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "top_failing_screen_ids": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "screen_id": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "screen_id",
+                "count"
+              ]
+            }
+          }
+        }
+      },
+      "Summary": {
+        "type": "object",
+        "properties": {
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Group"
+            }
+          }
+        },
+        "required": [
+          "groups"
+        ]
+      },
+      "ExportRecord": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "run",
+              "step",
+              "event",
+              "observation"
+            ]
+          },
+          "data": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "type",
+          "data"
+        ]
+      }
+    }
+  }
+}
