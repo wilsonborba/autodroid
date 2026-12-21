@@ -833,6 +833,10 @@ check_browser_control() {
     fi
     log_info "Testing browser control in a temporary profile. A window will open briefly."
     if ! result="$("$engine" --check-browser "$BROWSER_PATH")" || [[ "$result" != *"$marker"* ]]; then
+        if [[ "$BROWSER_MODE" == managed && "$OS_KEY" == linux && -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+           [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            log_warn "This host restricts user namespaces. If the dedicated Chrome cannot start its sandbox, choose --browser-mode reuse with your distribution's Chrome or Chromium."
+        fi
         log_err "Browser control verification failed. Check desktop access and Chrome dependencies, or retry with --defer-browser-check to leave browser automation disabled."
         exit 1
     fi
