@@ -306,3 +306,17 @@ pub struct DeviceSelectionResult {
     pub device: Option<Device>,
     pub reason: String,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterBrowserRequest {
+    pub display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BrowserActionRequest {
+    pub action_type: String,
+    #[serde(default)]
+    pub selector: Value,
+    #[serde(default)]
+    pub params: Value,
+}

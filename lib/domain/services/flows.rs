@@ -20,7 +20,10 @@ use crate::domain::models::{
     ScreenSnapshot, SharedStep, SingleActionRequest, SingleRequestExecutionResult,
     UpdateFlowRequest, UpdateSharedStepRequest, WaitScreenOutcome,
 };
-use crate::domain::services::devices::{DeviceService, DeviceServiceError};
+use crate::domain::services::devices::{
+    DeviceService, DeviceServiceError, browser_flow_params, browser_origin, browser_replay_allowed,
+    is_browser,
+};
 use crate::domain::services::planner::{PlannerError, RoutePlanner, WeightedDijkstraPlanner};
 use crate::domain::services::recording::{
     RecordingError, RecordingService, compute_screen_fingerprint, match_screen, redact_json_value,
@@ -229,6 +232,27 @@ impl DeviceDriver for AdbDeviceDriver {
         params: &'a Value,
     ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
         Box::pin(async move {
+            if is_browser(device_id) {
+                let started = Instant::now();
+                let (action_type, browser_params) = if action_type == "launch_app" {
+                    ("navigate", json!({"url":package_name}))
+                } else {
+                    (
+                        action_type,
+                        browser_flow_params(params.clone(), package_name),
+                    )
+                };
+                let result = self
+                    .devices
+                    .browser_action(device_id, action_type, selector, &browser_params)
+                    .await
+                    .map_err(map_device_err)?;
+                return Ok(DriverActionAck {
+                    duration_ms: started.elapsed().as_millis().max(1) as i64,
+                    recovery_ms: 0,
+                    immediate_screen: Some(result.screen),
+                });
+            }
             let (device, endpoint, _) = self
                 .devices
                 .resolve_authorized_endpoint(device_id)
@@ -319,6 +343,18 @@ impl DeviceDriver for AdbDeviceDriver {
         package_name: &'a str,
     ) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            if is_browser(device_id) {
+                self.devices
+                    .browser_action(
+                        device_id,
+                        "navigate",
+                        &Value::Null,
+                        &json!({"url":package_name}),
+                    )
+                    .await
+                    .map_err(map_device_err)?;
+                return Ok(());
+            }
             let (_device, endpoint, _) = self
                 .devices
                 .resolve_authorized_endpoint(device_id)
@@ -1632,10 +1668,17 @@ impl FlowService {
     }
 
     pub async fn plan_route(&self, req: &RoutePlanRequest) -> Result<RoutePlanResult, FlowError> {
-        let transitions = self
+        let mut transitions = self
             .recording
             .list_transitions(Some(&req.package_name), None)
             .await?;
+        if browser_origin(Some(&req.package_name)) {
+            transitions.retain(|t| {
+                t.repeatable
+                    && !t.is_dangerous
+                    && browser_replay_allowed(&t.action_type, &t.selector)
+            });
+        }
         let observations = self
             .recording
             .list_observations(Some(&req.package_name), None, 500)
@@ -2112,7 +2155,12 @@ impl FlowService {
             }
 
             for (owner_flow_id, pkg, step) in expanded_steps {
-                if current_app_package.as_deref() != Some(pkg.as_str())
+                // An external redirect may be the intended destination of this step.
+                // The browser verifies its expected origin under the action lock.
+                if !(is_browser(&req.device_id)
+                    && (step.action_type == "navigate"
+                        || step.params.get("expected_origin").is_some()))
+                    && current_app_package.as_deref() != Some(pkg.as_str())
                     && let Err(fail) = self
                         .verify_or_switch_app(
                             driver,
