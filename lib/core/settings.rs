@@ -212,6 +212,38 @@ pub enum SettingsError {
     InvalidCouchDbUrl { reason: &'static str },
 }
 
+#[derive(Debug, Clone)]
+pub struct BrowserConfig {
+    pub profile_root: PathBuf,
+    pub upload_root: PathBuf,
+    pub executable: Option<PathBuf>,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            profile_root: PathBuf::from("var/browser-profiles"),
+            upload_root: PathBuf::from("var/browser-uploads"),
+            executable: None,
+        }
+    }
+}
+
+impl BrowserConfig {
+    fn from_map(env: &HashMap<String, String>) -> Self {
+        let defaults = Self::default();
+        Self {
+            profile_root: get_non_empty(env, "AUTODROID_BROWSER_PROFILE_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or(defaults.profile_root),
+            upload_root: get_non_empty(env, "AUTODROID_BROWSER_UPLOAD_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or(defaults.upload_root),
+            executable: get_non_empty(env, "AUTODROID_BROWSER_EXECUTABLE").map(PathBuf::from),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub service: ServiceKind,
@@ -221,6 +253,7 @@ pub struct Settings {
     pub storage: StorageConfig,
     pub couchdb: Option<CouchDbConfig>,
     pub adb_path: Option<String>,
+    pub browser: BrowserConfig,
     pub cloud_base_url: String,
     cloud_enrollment_token: Option<String>,
     local_token: Option<String>,
@@ -300,6 +333,7 @@ impl Settings {
             storage,
             couchdb,
             adb_path,
+            browser: BrowserConfig::from_map(env),
             cloud_base_url,
             cloud_enrollment_token,
             local_token,
@@ -402,6 +436,9 @@ fn load_engine_conf_into_map(path: &Path, env: &mut HashMap<String, String>) {
             "port" => "PORT",
             "adb_path" => "AUTODROID_ADB_PATH",
             "cloud_base_url" => "AUTODROID_CLOUD_URL",
+            "browser_profile_root" => "AUTODROID_BROWSER_PROFILE_ROOT",
+            "browser_upload_root" => "AUTODROID_BROWSER_UPLOAD_ROOT",
+            "browser_executable" => "AUTODROID_BROWSER_EXECUTABLE",
             _ => continue,
         };
         if get_non_empty(env, target_env_key).is_none() {
