@@ -24,16 +24,21 @@ async fn serve(router: Router) -> String {
 #[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
 async fn browser_profile_runs_a_cross_origin_application() {
     let start = Instant::now();
+    let (visits, mut cookies_seen) = tokio::sync::mpsc::unbounded_channel();
     let site = serve(Router::new()
         .route("/form", get(|| async { Html(FORM) }))
         .route("/gate", get(|| async { Html("<title>Verification</title><label>Code <input autocomplete='one-time-code'></label>") }))
-        .route("/remember", get(|headers: HeaderMap| async move {
+        .route("/remember", get(|| async {
+            ([(header::CACHE_CONTROL, "no-store"), (header::SET_COOKIE,"test_session=fixture; HttpOnly; Path=/; Max-Age=300; SameSite=Strict")], Html("<title>First visit</title>"))
+        }))
+        .route("/check-cookie", get(move |headers: HeaderMap| { let visits = visits.clone(); async move {
             let returning = headers.get(header::COOKIE)
                 .and_then(|value| value.to_str().ok())
                 .is_some_and(|cookies| cookies.split(';').any(|cookie| cookie.trim() == "test_session=fixture"));
+            visits.send(returning).unwrap();
             let page = if returning { "<title>Returning visitor</title>" } else { "<title>First visit</title>" };
-            ([(header::SET_COOKIE,"test_session=fixture; HttpOnly; Path=/; Max-Age=300; SameSite=Strict")], Html(page))
-        }))
+            ([(header::CACHE_CONTROL, "no-store"), (header::VARY, "Cookie")], Html(page))
+        }}))
     ).await;
     let destination = format!("{site}/form");
     let entry = serve(Router::new().route(
@@ -154,11 +159,46 @@ async fn browser_profile_runs_a_cross_origin_application() {
         browser.snapshot(id).await.unwrap().title.as_deref(),
         Some("First visit")
     );
-    browser.stop(id).await.unwrap();
+    let check_cookie = json!({"url": format!("{site}/check-cookie")});
     browser
-        .execute(id, "navigate", &Value::Null, &visit)
+        .execute(id, "navigate", &Value::Null, &check_cookie)
         .await
         .unwrap();
+    assert_eq!(
+        cookies_seen.try_recv(),
+        Ok(true),
+        "Browser must have accepted fixture cookie before shutdown"
+    );
+    browser.stop(id).await.unwrap();
+    // Strict cookies are only included when the request originates on the same site.
+    // Recreate that context in the fresh browser before testing cookie persistence.
+    browser
+        .execute(
+            id,
+            "navigate",
+            &Value::Null,
+            &json!({"url": format!("{site}/form")}),
+        )
+        .await
+        .unwrap();
+    browser
+        .execute(
+            id,
+            "wait_for_selector",
+            &json!({"css": "#name"}),
+            &json!({"timeout_ms":5000}),
+        )
+        .await
+        .unwrap();
+    browser
+        .execute(id, "navigate", &Value::Null, &check_cookie)
+        .await
+        .unwrap();
+    assert_eq!(
+        cookies_seen.try_recv(),
+        Ok(true),
+        "Persistent cookie missing on same-site request after restart"
+    );
     assert_eq!(
         browser.snapshot(id).await.unwrap().title.as_deref(),
         Some("Returning visitor")

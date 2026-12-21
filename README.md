@@ -39,15 +39,20 @@ Android automation is the primary Delivery 1 target. iPhone support is optional 
 
 ## Chromium targets (Linux and macOS)
 
-Use the local engine in a graphical desktop session with Chrome or Chromium installed. Add
-`browser_enabled=true` to `engine.conf`. The engine opens a visible window on the first browser
-action. In this mode, operational API requests use the local engine access policy. Native clients
+Run `./scripts/install.sh` as the desktop user who will run the engine. At the browser
+prompt, choose your existing Chrome/Chromium or a dedicated copy of Chrome for Testing.
+The installer opens a temporary local page and uses the engine to click a button. A successful
+check enables browser automation. The test window closes and its temporary profile is removed.
+The first API action opens the selected managed profile in a visible window.
+
+In browser mode, operational API requests use the local engine access policy. Native clients
 on loopback can connect directly. Remote clients must supply the configured
 `AUTODROID_LOCAL_TOKEN` bearer token. Health, readiness and version remain public.
 
 1. Register a profile with `POST /devices/browser-profiles` and `{"display_name":"Work browser"}`.
    The returned device ID also appears in `GET /devices`. Each profile has its own storage and
-   session. Select its device ID for queued work using the existing allocation and run APIs.
+   session. Different profiles can work concurrently using the same browser installation.
+   Select a profile’s device ID for queued work using the existing allocation and run APIs.
 2. Send actions to `POST /devices/{device_id}/browser-actions`. For example, first send
    `{"action_type":"navigate","params":{"url":"https://example.org/form"}}`, then
    `{"action_type":"fill_text","selector":{"css":"#name"},"params":{"text":"A. García"}}`.
@@ -103,8 +108,24 @@ Common non-interactive options:
 
 ```bash
 ./scripts/install.sh --non-interactive --adb-mode auto --cloud-mode standalone
+./scripts/install.sh --non-interactive --browser-mode reuse
+./scripts/install.sh --non-interactive --browser-mode managed
 ./scripts/install.sh --dry-run
 ```
+
+On a new unattended install, browser automation is off by default. On a repeat unattended
+install, omitting the browser option preserves the current browser settings. Use
+`--browser-path "/absolute/path/to/chrome"` to select a specific executable.
+Managed mode downloads the official stable Chrome for Testing for Linux or macOS.
+It stores the binary separately from system Chrome and user profiles. Run the installer
+again with managed mode to select the current stable version.
+
+For a host without desktop access during installation, add `--defer-browser-check` to an
+explicit reuse or managed selection. This stages the browser with automation disabled.
+Run the same selection again from the engine user's graphical session to verify and enable it.
+On Linux, SSH works when that account can access the server's logged-in desktop. For X11,
+`xdpyinfo` from the SSH shell checks the current display without opening a window. For work
+that continues after SSH disconnects, run the engine independently in that desktop session.
 
 Remove AutoDroid cleanly:
 
@@ -113,7 +134,7 @@ Remove AutoDroid cleanly:
 ./scripts/uninstall.sh --purge-data
 ```
 
-`uninstall.sh` removes managed ADB binaries only when `adb_managed=true` and the recorded path is inside `<install-dir>/bin/platform-tools/`. It never deletes a reused system ADB. User data (`var/` and `.env`) is preserved unless `--purge-data` is supplied.
+`uninstall.sh` removes managed ADB binaries only when `adb_managed=true` and the recorded path is inside `<install-dir>/bin/platform-tools/`. It never deletes a reused system ADB. Uninstall also removes the dedicated browser installation when its ownership marker is present. It preserves a reused Chrome/Chromium. User data (`var/` and `.env`) is preserved unless `--purge-data` is supplied.
 
 ## Systemd Services and Database Migrations
 

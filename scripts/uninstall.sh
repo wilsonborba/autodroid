@@ -39,7 +39,7 @@ Options:
   --config FILE         Path to engine.conf.
   --config-dir DIR      Directory containing engine.conf.
   --install-dir DIR     AutoDroid managed install directory fallback.
-  --purge-data          Remove user data (var/ and .env). Kept by default.
+  --purge-data          Remove var/ (including default browser profiles) and .env.
   --dry-run             Print actions without deleting files or stopping services.
   --yes, -y             Skip confirmation prompt.
   -h, --help            Show this help message and exit.
@@ -238,12 +238,29 @@ remove_config_and_data() {
     local var_dir="$INSTALL_DIR/var"
     local cache_dir="$INSTALL_DIR/.cache"
 
-    if [[ -d "$bin_dir" ]]; then
+    # The installer may share bin/ with a browser the user chose to reuse.
+    # Only remove the dedicated directory created by browser-install.sh.
+    local browser_dir="$bin_dir/browser"
+    if [[ -L "$bin_dir" || -L "$browser_dir" ]]; then
+        log_warn "Preserving linked browser directory $browser_dir."
+    elif [[ -f "$browser_dir/.autodroid-managed" && ! -L "$browser_dir/.autodroid-managed" ]]; then
         if [[ "$DRY_RUN" == true ]]; then
-            log_info "[dry-run] Would remove managed binaries directory $bin_dir"
+            log_info "[dry-run] Would remove AutoDroid-managed browser $browser_dir"
         else
-            rm -rf "$bin_dir"
-            log_info "Removed managed binaries directory $bin_dir"
+            rm -rf "$browser_dir"
+            log_info "Removed AutoDroid-managed browser $browser_dir"
+        fi
+    elif [[ -d "$browser_dir" ]]; then
+        log_info "Preserving unmanaged browser directory $browser_dir."
+    fi
+
+    if [[ -d "$bin_dir" && ! -L "$bin_dir" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+            log_info "[dry-run] Would remove AutoDroid binaries from $bin_dir"
+        else
+            rm -f "$bin_dir/autodroid-engine" "$bin_dir/autodroid-cloud"
+            rmdir "$bin_dir" 2>/dev/null || true
+            log_info "Removed AutoDroid binaries from $bin_dir"
         fi
     fi
 

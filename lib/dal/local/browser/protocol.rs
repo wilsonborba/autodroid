@@ -124,15 +124,19 @@ impl Session {
 
     pub(super) async fn stop(mut self) -> Result<()> {
         if !self.exited()? {
+            // Chromium can close CDP before sending the Browser.close reply.
+            // Wait for the owning process to finish flushing its profile.
             let _ = self.command("Browser.close", json!({})).await;
-            if timeout(Duration::from_secs(5), self.child.wait())
-                .await
-                .is_err()
-            {
+        }
+        match timeout(Duration::from_secs(15), self.child.wait()).await {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(_)) => Err(BrowserError::Protocol("Browser.close")),
+            Ok(Err(error)) => Err(error.into()),
+            Err(_) => {
                 self.child.kill().await?;
+                Err(BrowserError::Timeout)
             }
         }
-        Ok(())
     }
 
     pub(super) async fn command(&mut self, method: &'static str, params: Value) -> Result<Value> {
