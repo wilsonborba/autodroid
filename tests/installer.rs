@@ -534,6 +534,198 @@ fn service_scripts_and_package_release_dry_runs_match_contracts() {
         "package-release failed: {pkg_text}"
     );
     assert!(out_dir.join("autodroid-linux-x64.tar.gz").exists());
+    let listing = Command::new("tar")
+        .arg("-tzf")
+        .arg(out_dir.join("autodroid-linux-x64.tar.gz"))
+        .output()
+        .unwrap();
+    check_install(&listing);
+    assert!(String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .any(|entry| entry.ends_with("/scripts/browser-install.sh")));
     assert!(out_dir.join("SHA256SUMS").exists());
     assert!(pkg_text.contains("autodroid-linux-x64.tar.gz: OK"));
+}
+
+/// An isolated package layout. The helper can exercise normal discovery, copying
+/// and launch without reading the operator's browser, ADB or installation.
+struct BrowserInstall {
+    temp: TempDir,
+}
+
+impl BrowserInstall {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        for script in fs::read_dir(scripts_dir()).unwrap().flatten() {
+            if script.path().extension().is_some_and(|ext| ext == "sh") {
+                fs::copy(script.path(), root.join("scripts").join(script.file_name())).unwrap();
+            }
+        }
+        write_fake_usable_adb(&root.join("tools/adb"), true);
+        write_executable(
+            &root.join("tools/chromium"),
+            "#!/bin/sh\necho 'Chromium 123.0.0.1'\n",
+        );
+        write_executable(&root.join("target/release/autodroid-engine"),
+            "#!/bin/sh\n[ \"$1\" = --check-browser ] && [ -x \"$2\" ] || exit 3\nprintf '%s\\n' \"$2\" >> \"$HOME/checks\"\necho 'AutoDroid browser control verified.'\n");
+        // A fake uid prevents the uninstaller touching systemd even in root CI.
+        write_executable(
+            &root.join("tools/id"),
+            "#!/bin/sh\nif [ \"$1\" = -u ]; then echo 1000; else exec /usr/bin/id \"$@\"; fi\n",
+        );
+        Self { temp }
+    }
+
+    fn command(&self, script: &str) -> Command {
+        let root = self.temp.path();
+        let mut cmd = Command::new("bash");
+        cmd.env_clear()
+            .env("HOME", root.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.join("tools").display()),
+            )
+            .env("DISPLAY", ":fake")
+            .arg(root.join("scripts").join(script))
+            .arg("--config-dir")
+            .arg(root.join("config"));
+        cmd
+    }
+
+    fn install(&self, args: &[&str]) -> Output {
+        self.command("install.sh")
+            .args([
+                "--non-interactive",
+                "--adb-mode",
+                "reuse",
+                "--skip-udev",
+                "--install-dir",
+            ])
+            .arg(self.temp.path().join("install"))
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn config(&self) -> String {
+        fs::read_to_string(self.temp.path().join("config/engine.conf")).unwrap()
+    }
+}
+
+fn check_install(out: &Output) {
+    assert!(out.status.success(), "{}", combined_output(out));
+}
+
+#[test]
+fn browser_install_modes_preserve_selection_and_user_executable() {
+    let fixture = BrowserInstall::new();
+    let root = fixture.temp.path();
+    let browser = root.join("tools/chromium");
+    check_install(&fixture.install(&["--browser-mode", "off"]));
+    assert!(fixture.config().contains("browser_enabled=false"));
+    assert!(!root.join("home/checks").exists());
+    check_install(&fixture.install(&["--browser-path", browser.to_str().unwrap()]));
+    let enabled = fixture.config();
+    assert!(enabled.contains("browser_enabled=true"));
+    assert!(enabled.contains(&format!("browser_executable={}", browser.display())));
+    assert!(fs::read_to_string(root.join("home/checks"))
+        .unwrap()
+        .lines()
+        .any(|s| s == browser.to_str().unwrap()));
+    check_install(&fixture.install(&[]));
+    assert!(fixture.config().contains("browser_enabled=true"));
+    check_install(&fixture.install(&["--browser-mode", "off"]));
+    assert!(fixture.config().contains("browser_enabled=false"));
+    check_install(
+        &fixture
+            .command("uninstall.sh")
+            .arg("--yes")
+            .output()
+            .unwrap(),
+    );
+    assert!(browser.is_file());
+}
+
+#[test]
+fn browser_install_managed_dry_run_and_download_failure_preserve_config() {
+    let fixture = BrowserInstall::new();
+    let root = fixture.temp.path();
+    write_executable(
+        &root.join("tools/curl"),
+        "#!/bin/sh\necho called >> \"$HOME/downloads\"\nexit 22\n",
+    );
+    check_install(&fixture.install(&["--browser-mode", "managed", "--dry-run"]));
+    assert!(!root.join("home/downloads").exists());
+    assert!(!root.join("install").exists());
+    check_install(&fixture.install(&["--browser-mode", "off"]));
+    let previous = fixture.config();
+    let failed = fixture.install(&["--browser-mode", "managed"]);
+    assert!(!failed.status.success(), "{}", combined_output(&failed));
+    assert!(root.join("home/downloads").exists());
+    assert_eq!(fixture.config(), previous);
+}
+
+#[test]
+fn browser_install_managed_extracts_matching_build_and_checks_it() {
+    let fixture = BrowserInstall::new();
+    let root = fixture.temp.path();
+    // Exercise real zip extraction and version verification without a network request.
+    let archive_root = root.join("archive");
+    write_executable(
+        &archive_root.join("chrome-linux64/chrome"),
+        "#!/bin/sh\necho 'Google Chrome for Testing 123.0.0.1'\n",
+    );
+    let archive = root.join("home/browser.zip");
+    check_install(
+        &Command::new("zip")
+            .current_dir(&archive_root)
+            .arg("-q")
+            .arg(&archive)
+            .arg("chrome-linux64/chrome")
+            .output()
+            .unwrap(),
+    );
+    write_executable(&root.join("tools/uname"), "#!/bin/sh\ncase \"$1\" in -m) echo x86_64;; -s) echo Linux;; *) exec /usr/bin/uname \"$@\";; esac\n");
+    write_executable(
+        &root.join("tools/curl"),
+        r#"#!/bin/sh
+case " $* " in
+    *LATEST_RELEASE_STABLE*) echo 123.0.0.1 ;;
+    *'/123.0.0.1/linux64/chrome-linux64.zip '*) while [ "$1" != "-o" ]; do shift; done; cp "$HOME/browser.zip" "$2" ;;
+    *) exit 24 ;;
+esac
+"#,
+    );
+    check_install(&fixture.install(&["--browser-mode", "managed"]));
+    let browser = root.join("install/bin/browser/123.0.0.1-linux64/chrome");
+    assert!(browser.is_file());
+    assert!(fixture.config().contains("browser_managed=true"));
+    assert!(fs::read_to_string(root.join("home/checks"))
+        .unwrap()
+        .contains(browser.to_str().unwrap()));
+    check_install(
+        &fixture
+            .command("uninstall.sh")
+            .arg("--yes")
+            .output()
+            .unwrap(),
+    );
+    assert!(!browser.exists());
+    assert!(root.join("tools/chromium").exists());
+}
+
+#[test]
+fn browser_install_managed_on_unsupported_host_reports_failure() {
+    let fixture = BrowserInstall::new();
+    write_executable(
+        &fixture.temp.path().join("tools/uname"),
+        "#!/bin/sh\ncase \"$1\" in -s) echo FreeBSD;; -m) echo amd64;; esac\n",
+    );
+    let out = fixture.install(&["--browser-mode", "managed"]);
+    assert!(!out.status.success());
+    assert!(combined_output(&out).to_lowercase().contains("freebsd"));
+    assert!(!fixture.temp.path().join("home/checks").exists());
 }

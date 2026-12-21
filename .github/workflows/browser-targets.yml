@@ -8,6 +8,7 @@ on:
       - 'lib/**'
       - 'migrations/**'
       - 'tests/**'
+      - 'scripts/**'
 permissions:
   contents: read
 jobs:
@@ -32,3 +33,30 @@ jobs:
           cargo test --locked --test devices registered_browser_profile
           cargo test --locked --test browser_targets -- --ignored --nocapture
           cargo test --locked --test devices browser_ -- --ignored --nocapture
+
+      - name: Verify packaged installer with a real browser
+        shell: bash
+        run: |
+          cargo test --locked --test installer browser_install
+          cargo build --locked --bin autodroid-engine
+          setup="$RUNNER_TEMP/browser-installer-package"
+          mkdir -p "$setup/scripts" "$setup/bin" "$setup/tools"
+          cp scripts/*.sh "$setup/scripts/"
+          cp target/debug/autodroid-engine "$setup/bin/"
+          printf '%s\n' '#!/bin/sh' 'case "$1" in version) echo "Android Debug Bridge version 1.0.41";; *) echo "pair HOST[:PORT] [PAIRING_CODE]";; esac' > "$setup/tools/adb"
+          chmod +x "$setup/tools/adb"
+          export PATH="$setup/tools:$PATH"
+          display=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            display=(xvfb-run -a)
+            chrome="$(command -v google-chrome)"
+          else
+            chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          fi
+          for mode in reuse managed; do
+            options=(--browser-mode "$mode")
+            if [[ "$mode" == reuse ]]; then options+=(--browser-path "$chrome"); fi
+            "${display[@]}" bash "$setup/scripts/install.sh" --non-interactive --skip-udev \
+              --adb-mode reuse --install-dir "$setup/install-$mode" --config-dir "$setup/config-$mode" "${options[@]}"
+            grep -Fx 'browser_enabled=true' "$setup/config-$mode/engine.conf"
+          done
