@@ -20,11 +20,6 @@ impl ActionTrace {
         protected: Vec<String>,
         mut intent: ExternalStepIntent<'_>,
     ) -> Result<Self, DeviceServiceError> {
-        if intent.metadata.is_some_and(|value| !value.is_object()) {
-            return Err(DeviceServiceError::BadRequest(
-                "Action metadata must be an object.".into(),
-            ));
-        }
         let redact = intent.redact_input;
         if redact {
             intent.metadata = None;

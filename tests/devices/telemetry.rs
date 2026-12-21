@@ -223,6 +223,40 @@ async fn android_case(app: &TestApp) {
     )
     .await;
     assert_eq!(rows["actions"].as_array().unwrap().len(), 1);
+    // Metadata can also be a scalar JSON value. Round-trip it without stringifying it twice.
+    let safe_run = data(
+        app,
+        Method::POST,
+        "/runs/external",
+        Some(json!({"device_id":device})),
+    )
+    .await;
+    let safe_id = safe_run["run_id"].as_str().unwrap();
+    data(
+        app,
+        Method::POST,
+        &format!("/devices/{device}/actions"),
+        Some(json!({
+            "run_id":safe_id,"action":{"type":"back"},"metadata":"manually reviewed"
+        })),
+    )
+    .await;
+    let observed = data(
+        app,
+        Method::GET,
+        &format!("/telemetry/actions?run_id={safe_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(observed["actions"][0]["metadata"], "manually reviewed");
+    data(
+        app,
+        Method::POST,
+        &format!("/runs/{safe_id}/complete"),
+        Some(json!({})),
+    )
+    .await;
+
     app.adb.state.lock().unwrap().reject_type_text = true;
     let run = data(
         app,

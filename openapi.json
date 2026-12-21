@@ -1111,8 +1111,7 @@
             "description": "Optional logical step label; defaults to the action type."
           },
           "metadata": {
-            "type": "object",
-            "description": "Caller context for this action."
+            "description": "Caller-supplied JSON for this action. Omitted from telemetry when redact_input is true."
           },
           "redact_input": {
             "type": "boolean",
@@ -1183,8 +1182,7 @@
             "description": "Optional logical step label; defaults to the action type."
           },
           "metadata": {
-            "type": "object",
-            "description": "Caller context for this action."
+            "description": "Caller-supplied JSON for this action. Omitted from telemetry when redact_input is true."
           },
           "redact_input": {
             "type": "boolean",
