@@ -79,6 +79,19 @@ impl BrowserAdapter {
         Ok(())
     }
 
+    /// Close each owned process so Chromium can flush its persistent profile.
+    pub async fn shutdown(&self) {
+        let profiles = std::mem::take(&mut *self.profiles.lock().await);
+        futures_util::future::join_all(profiles.into_values().map(|profile| async move {
+            if let Some(session) = profile.lock().await.take()
+                && let Err(err) = session.stop().await
+            {
+                crate::core::logs::warning("browser.shutdown", &err.to_string());
+            }
+        }))
+        .await;
+    }
+
     pub async fn snapshot(&self, device_id: &str) -> Result<ScreenSnapshot, BrowserError> {
         Ok(self
             .execute(device_id, "dump_dom", &Value::Null, &Value::Null)
