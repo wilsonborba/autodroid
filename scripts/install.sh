@@ -22,6 +22,8 @@ BROWSER_PATH=""
 BROWSER_ENABLED=false
 BROWSER_MANAGED=false
 DEFER_BROWSER_CHECK=false
+BROWSER_ONLY=false
+FULL_INSTALL_REQUESTED=false
 CLOUD_MODE="standalone"
 CLOUD_BASE_URL="${AUTODROID_CLOUD_URL:-$DEFAULT_CLOUD_URL}"
 INSTALL_DIR="${AUTODROID_HOME:-}"
@@ -75,11 +77,17 @@ Options:
   --skip-udev                    Skip Linux udev rule setup.
   --dry-run                      Print actions without downloading or changing files.
   -h, --help                     Show this help message and exit.
+
+On an existing engine, the browser menu or browser flags update only the browser.
+Specify ADB, cloud, host, port or service-user options for a full install.
 EOF
 }
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
+        case "${1%%=*}" in
+            --adb-mode|--cloud-mode|--cloud-url|--host|--port|--service-user) FULL_INSTALL_REQUESTED=true ;;
+        esac
         case "$1" in
             --non-interactive|--yes|-y)
                 NON_INTERACTIVE=true
@@ -276,6 +284,16 @@ detect_platform() {
     log_info "Detected platform: $OS_DISPLAY ($ARCH_KEY)"
 }
 
+read_setting() {
+    awk -v key="$1" '$0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        sub(/[[:space:]]*$/, "")
+        gsub(/^"|"$/, "")
+        print
+        exit
+    }' "$CONFIG_DIR/engine.conf"
+}
+
 resolve_default_paths() {
     local uid
     uid="$(id -u)"
@@ -301,6 +319,15 @@ resolve_default_paths() {
     fi
 
     CONFIG_FILE="$CONFIG_DIR/engine.conf"
+    if [[ "$FULL_INSTALL_REQUESTED" == false && -f "$CONFIG_FILE" &&
+          ( -n "$BROWSER_MODE" || ( "$NON_INTERACTIVE" == false && -t 0 && "$OS_KEY" != freebsd ) ) ]]; then
+        BROWSER_ONLY=true
+        local configured_dir configured_user
+        configured_dir="$(read_setting install_dir)"
+        configured_user="$(read_setting service_user)"
+        INSTALL_DIR="${configured_dir:-$INSTALL_DIR}"
+        SERVICE_USER="${configured_user:-$SERVICE_USER}"
+    fi
     MANAGED_TOOLS_DIR="$INSTALL_DIR/bin/platform-tools"
     MANAGED_ADB_PATH="$MANAGED_TOOLS_DIR/adb"
 }
@@ -764,13 +791,15 @@ select_cloud_mode() {
 write_browser_config() {
     local old=/dev/null
     if [[ -f "$CONFIG_FILE" ]]; then old="$CONFIG_FILE"; fi
-    awk -v mode="$BROWSER_MODE" '
+    awk -v mode="$BROWSER_MODE" -v targeted="$BROWSER_ONLY" '
         /^[[:space:]]*browser_[[:alnum:]_]+[[:space:]]*=/ {
             if (mode != "" && $0 ~ /^[[:space:]]*browser_enabled[[:space:]]*=/) next
             if ((mode == "reuse" || mode == "managed") &&
                 $0 ~ /^[[:space:]]*browser_(managed|executable)[[:space:]]*=/) next
             print
+            next
         }
+        targeted == "true" { print }
     ' "$old"
     if [[ -z "$BROWSER_MODE" ]] && grep -Eq '^[[:space:]]*browser_enabled[[:space:]]*=' "$old"; then
         return 0
@@ -793,6 +822,10 @@ check_browser_control() {
                      "$REPO_DIR/autodroid-engine" "$INSTALL_DIR/bin/autodroid-engine"; do
         if [[ -f "$candidate" && -x "$candidate" ]]; then engine="$candidate"; break; fi
     done
+    local installed="$INSTALL_DIR/bin/autodroid-engine"
+    if [[ "$BROWSER_ONLY" == true && -f "$installed" && -x "$installed" ]] && LC_ALL=C grep -aFq "$marker" "$installed"; then
+        engine="$installed"
+    fi
     # Older engines silently start the normal service on unknown arguments.
     if [[ -z "$engine" ]] || ! LC_ALL=C grep -aFq "$marker" "$engine"; then
         log_err "Browser verification requires a compatible autodroid-engine. Install a current release or build with cargo build --release --bin autodroid-engine."
@@ -802,6 +835,9 @@ check_browser_control() {
     if ! result="$("$engine" --check-browser "$BROWSER_PATH")" || [[ "$result" != *"$marker"* ]]; then
         log_err "Browser control verification failed. Check desktop access and Chrome dependencies, or retry with --defer-browser-check to leave browser automation disabled."
         exit 1
+    fi
+    if [[ "$BROWSER_ONLY" == true && "$engine" != "$installed" ]]; then
+        replace_binary "$engine" autodroid-engine
     fi
     log_info "$marker"
     BROWSER_ENABLED=true
@@ -823,6 +859,9 @@ resolve_browser() {
     source "$SCRIPT_DIR/browser-install.sh"
     if [[ -z "$BROWSER_MODE" ]]; then
         detected="$(detect_browser)" || detected=""
+        if [[ "$BROWSER_ONLY" == true ]]; then
+            log_info "Existing engine detected. Only browser settings will change. Use --adb-mode auto for a full install."
+        fi
         printf '\nOptional browser automation (visible Chrome or Chromium)\n'
         printf '  Enter  Keep current settings (new installation: off)\n'
         printf '  1      Turn off browser automation\n'
@@ -980,6 +1019,36 @@ EOF
     fi
 }
 
+# Replace the directory entry atomically so running processes retain the original executable.
+replace_binary() {
+    local src="$1" name="$2" bin_dir="$INSTALL_DIR/bin" staged
+    mkdir -p "$bin_dir"
+    staged="$(mktemp "$bin_dir/.$name.XXXXXX")"
+    if ! cp "$src" "$staged" || ! chmod 0755 "$staged" || ! mv -f "$staged" "$bin_dir/$name"; then
+        unlink "$staged"
+        log_err "Could not install $bin_dir/$name."
+        exit 1
+    fi
+    log_info "Installed binary: $bin_dir/$name"
+}
+
+update_browser_only() {
+    if [[ -z "$BROWSER_MODE" ]]; then
+        log_info "Existing configuration unchanged."
+        return 0
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+        log_info "[dry-run] Would update only browser settings in $CONFIG_FILE"
+        return 0
+    fi
+    local staged
+    staged="$(mktemp "$CONFIG_DIR/.engine.conf.XXXXXX")"
+    cp -p "$CONFIG_FILE" "$staged"
+    write_browser_config > "$staged"
+    mv -f "$staged" "$CONFIG_FILE"
+    log_info "Updated browser settings in $CONFIG_FILE. Restart the engine when ready to apply them."
+}
+
 install_service_binaries() {
     local bin_dir="$INSTALL_DIR/bin"
     local installed_any=false
@@ -1003,10 +1072,7 @@ install_service_binaries() {
             if [[ "$DRY_RUN" == true ]]; then
                 log_info "[dry-run] Would copy $src to $bin_dir/$binary_name"
             else
-                mkdir -p "$bin_dir"
-                cp "$src" "$bin_dir/$binary_name"
-                chmod 0755 "$bin_dir/$binary_name"
-                log_info "Installed binary: $bin_dir/$binary_name"
+                replace_binary "$src" "$binary_name"
             fi
         fi
     done
@@ -1109,6 +1175,10 @@ main() {
     detect_platform
     resolve_default_paths
     resolve_browser
+    if [[ "$BROWSER_ONLY" == true ]]; then
+        update_browser_only
+        return 0
+    fi
     install_service_binaries
     resolve_adb
     configure_linux_udev
