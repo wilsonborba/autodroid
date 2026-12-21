@@ -25,10 +25,10 @@ jobs:
         run: |
           cargo test --locked --test devices registered_browser_profile
           xvfb-run -a cargo test --locked --test browser_targets -- --ignored --nocapture
-          xvfb-run -a cargo test --locked --test devices browser_queue_ -- --ignored --nocapture
+          xvfb-run -a cargo test --locked --test devices browser_ -- --ignored --nocapture
       - name: Test with a visible Chromium window on macOS
         if: runner.os == 'macOS'
         run: |
           cargo test --locked --test devices registered_browser_profile
           cargo test --locked --test browser_targets -- --ignored --nocapture
-          cargo test --locked --test devices browser_queue_ -- --ignored --nocapture
+          cargo test --locked --test devices browser_ -- --ignored --nocapture
