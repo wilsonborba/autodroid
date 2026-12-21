@@ -2022,33 +2022,64 @@ async fn registered_browser_profile_is_one_unselected_cdp_target_after_discovery
 
 #[tokio::test]
 #[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
-async fn browser_queue_stops_for_human_sign_in_on_the_requested_profile() {
-    assert_browser_queue_gate(
-        "<title>Sign in</title><input type='password'>",
-        "waiting_for_sign_in",
-    )
-    .await;
+async fn browser_queue_resumes_a_previously_blocked_click() {
+    assert_browser_queue_gate(BrowserGateScenario::BeforeClick).await;
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_queue_preserves_a_click_sent_before_sign_in() {
+    assert_browser_queue_gate(BrowserGateScenario::AfterClick).await;
 }
 
 #[tokio::test]
 #[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
 async fn browser_queue_stops_for_an_unfamiliar_dialog() {
-    assert_browser_queue_gate(
-        "<title>Form</title><dialog open>Choose your contact preference</dialog>",
-        "waiting_for_decision",
-    )
-    .await;
+    assert_browser_queue_gate(BrowserGateScenario::Decision).await;
 }
 
-async fn assert_browser_queue_gate(html: &'static str, status_after_navigation: &str) {
+#[derive(Clone, Copy, PartialEq)]
+enum BrowserGateScenario {
+    BeforeClick,
+    AfterClick,
+    Decision,
+}
+
+async fn assert_browser_queue_gate(scenario: BrowserGateScenario) {
     use autodroid::domain::services::queue::QueueService;
     use autodroid::domain::tasks::{DispatcherConfig, DispatcherTask};
     use axum::{response::Html, routing::get};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let app = setup_devices(true).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
-    let site = axum::Router::new().route("/", get(move || async move { Html(html) }));
+    let completed_by_user = Arc::new(AtomicBool::new(false));
+    let flag = completed_by_user.clone();
+    let site = axum::Router::new()
+        .route(
+            "/",
+            get(move || async move {
+                let gate = match scenario {
+                    BrowserGateScenario::Decision => {
+                        "<dialog open>Choose your contact preference</dialog>"
+                    }
+                    BrowserGateScenario::BeforeClick => "<input type='password'>",
+                    BrowserGateScenario::AfterClick => "",
+                };
+                Html(format!(
+                    "{gate}{}",
+                    include_str!("fixtures/browser_queue_gate.html")
+                ))
+            }),
+        )
+        .route(
+            "/operator-completed",
+            get(move || {
+                let ok = flag.load(Ordering::SeqCst);
+                async move { axum::Json(ok) }
+            }),
+        );
     tokio::spawn(async move { axum::serve(listener, site).await.unwrap() });
 
     let (_, profile) = send_json(
@@ -2067,12 +2098,23 @@ async fn assert_browser_queue_gate(html: &'static str, status_after_navigation: 
     )
     .await;
     assert!(status.is_success());
+    let (_, landing) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/browser-actions"),
+        Some(json!({"action_type":"navigate","params":{"url":origin}})),
+    )
+    .await;
+    assert_eq!(
+        landing["data"]["screen"]["package_name"], origin,
+        "{landing}"
+    );
     let (status, flow) = send_json(
         &app.router,
         Method::POST,
         "/flows",
-        Some(json!({"name":"Open test form","package_name":origin,
-            "steps":[{"name":"Navigate","action_type":"navigate","params":{"url":origin}}]})),
+        Some(json!({"name":"Submit fixture","package_name":origin,
+            "steps":[{"name":"Submit","action_type":"click_selector","selector":{"css":"#submit"}}]})),
     )
     .await;
     assert!(status.is_success(), "{flow}");
@@ -2096,10 +2138,72 @@ async fn assert_browser_queue_gate(html: &'static str, status_after_navigation: 
     dispatcher.run_once().await;
     dispatcher.wait_active_workers().await;
     let (_, detail) = send_json(&app.router, Method::GET, &format!("/runs/{run_id}"), None).await;
-    assert_eq!(
-        detail["data"]["status"], status_after_navigation,
-        "{detail}"
-    );
+    let expected = if scenario == BrowserGateScenario::Decision {
+        "waiting_for_decision"
+    } else {
+        "waiting_for_sign_in"
+    };
+    assert_eq!(detail["data"]["status"], expected, "{detail}");
+    if scenario != BrowserGateScenario::Decision {
+        let path = format!("/runs/{run_id}/resume");
+        let (status, _) = send_json(&app.router, Method::POST, &path, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // The fixture stands in for a person finishing the mock page's sign-in.
+        completed_by_user.store(true, Ordering::SeqCst);
+        let actions = format!("/devices/{id}/browser-actions");
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (_, result) = send_json(
+                    &app.router,
+                    Method::POST,
+                    &actions,
+                    Some(json!({"action_type":"dump_dom"})),
+                )
+                .await;
+                if result["data"]["screen"]["metadata"]["gate"].is_null() {
+                    break result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let clicks_before = if scenario == BrowserGateScenario::BeforeClick {
+            "Submissions: 0"
+        } else {
+            "Submissions: 1"
+        };
+        assert!(
+            observed["data"]["screen"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["text"] == clicks_before),
+            "{observed}"
+        );
+        let (status, result) = send_json(&app.router, Method::POST, &path, Some(json!({}))).await;
+        assert!(status.is_success(), "{result}");
+        dispatcher.run_once().await;
+        dispatcher.wait_active_workers().await;
+        let (_, detail) =
+            send_json(&app.router, Method::GET, &format!("/runs/{run_id}"), None).await;
+        assert_eq!(detail["data"]["status"], "completed", "{detail}");
+        let (_, result) = send_json(
+            &app.router,
+            Method::POST,
+            &actions,
+            Some(json!({"action_type":"dump_dom"})),
+        )
+        .await;
+        assert!(
+            result["data"]["screen"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["text"] == "Submissions: 1"),
+            "{result}"
+        );
+    }
     let (status, _) = send_json(
         &app.router,
         Method::POST,
