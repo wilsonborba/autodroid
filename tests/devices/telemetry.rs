@@ -159,7 +159,8 @@ async fn lifecycle(
 }
 
 async fn android_case(app: &TestApp) {
-    let serial = "USB-TELEMETRY-01";
+    let unique = uuid::Uuid::new_v4().to_string();
+    let serial = unique.as_str();
     app.adb.set_devices(vec![DiscoveredAdbDevice {
         endpoint: serial.into(),
         transport_type: AdbTransportKind::Usb,
@@ -173,7 +174,7 @@ async fn android_case(app: &TestApp) {
         serial,
         DeviceIdentityProbe {
             hardware_serial: Some(serial.into()),
-            android_id: Some("test-id".into()),
+            android_id: Some(unique.clone()),
             manufacturer: None,
             model: Some("Pixel".into()),
             android_version: None,
@@ -183,7 +184,17 @@ async fn android_case(app: &TestApp) {
         },
     );
     let discovery = data(app, Method::POST, "/devices/discover", None).await;
-    let device = discovery["devices"][0]["id"].as_str().unwrap();
+    let rows = discovery["devices"].as_array().unwrap();
+    let device = rows
+        .iter()
+        .find(|d| {
+            d["transports"]
+                .as_array()
+                .is_some_and(|ts| ts.iter().any(|t| t["endpoint"] == serial))
+        })
+        .expect("discovered fixture device")["id"]
+        .as_str()
+        .unwrap();
     let screen = json!({"package_name":"example.app","title":SECRET,"metadata":{"field":SECRET},"elements":[]});
     let action = json!({"action":{"type":"type_text","text":SECRET},"package_name":"example.app","selector":{"text":SECRET},"from_screen":screen,"to_screen":screen});
     lifecycle(
@@ -204,8 +215,55 @@ async fn android_case(app: &TestApp) {
     .await;
     assert!(legacy["output"]["success"].as_bool().unwrap());
     assert!(legacy.get("run_id").is_none());
-    let rows = data(app, Method::GET, "/telemetry/actions", None).await;
+    let rows = data(
+        app,
+        Method::GET,
+        &format!("/telemetry/actions?device_id={device}"),
+        None,
+    )
+    .await;
     assert_eq!(rows["actions"].as_array().unwrap().len(), 1);
+    app.adb.state.lock().unwrap().reject_type_text = true;
+    let run = data(
+        app,
+        Method::POST,
+        "/runs/external",
+        Some(json!({"device_id":device})),
+    )
+    .await;
+    let id = run["run_id"].as_str().unwrap();
+    let (status,error)=request(app,Method::POST,&format!("/devices/{device}/actions"),None,
+        Some(json!({"run_id":id,"action":{"type":"type_text","text":SECRET},"redact_input":true,"from_screen":screen}))).await;
+    assert!(!status.is_success());
+    assert!(!error.contains(SECRET));
+    let failed = data(
+        app,
+        Method::GET,
+        &format!("/telemetry/actions?run_id={id}&success=false"),
+        None,
+    )
+    .await;
+    assert_eq!(failed["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(failed["actions"][0]["status"], "failed");
+    assert!(failed["actions"][0]["error_code"].is_string());
+    assert!(!failed.to_string().contains(SECRET));
+    data(
+        app,
+        Method::POST,
+        &format!("/runs/{id}/complete"),
+        Some(json!({"status":"failed","error_code":"adapter_error"})),
+    )
+    .await;
+    let (status, export) = request(
+        app,
+        Method::GET,
+        &format!("/telemetry/export.ndjson?run_id={id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!export.contains(SECRET));
 }
 
 #[tokio::test]

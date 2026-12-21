@@ -172,7 +172,7 @@
       "post": {
         "operationId": "completeExternalRun",
         "summary": "Finish a caller-driven run",
-        "description": "The run must be owned by the caller. Active steps must finish before completion.",
+        "description": "Successful completion requires all steps to finish. Explicit failure or cancellation closes outstanding steps with an unknown outcome. No action is replayed.",
         "parameters": [
           {
             "in": "path",
@@ -982,7 +982,13 @@
           },
           "severity": {
             "type": "string",
-            "default": "info"
+            "default": "info",
+            "enum": [
+              "debug",
+              "info",
+              "warning",
+              "error"
+            ]
           },
           "payload": {},
           "run_step_id": {

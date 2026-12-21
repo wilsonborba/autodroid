@@ -431,7 +431,7 @@ async fn list_observations_handler(
             query.package_name.as_deref(),
             query.transition_id.as_deref(),
             query.limit.unwrap_or(100),
-            super::authorize_local_engine(&state, &headers, peer.as_deref()).is_ok(),
+            super::authorize_local_engine(&state, &headers, peer.as_deref(), true).is_ok(),
             extract_user_uuid(&headers).as_deref(),
         )
         .await
