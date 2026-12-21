@@ -2148,6 +2148,18 @@ async fn assert_browser_queue_gate(scenario: BrowserGateScenario) {
         let path = format!("/runs/{run_id}/resume");
         let (status, _) = send_json(&app.router, Method::POST, &path, Some(json!({}))).await;
         assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = send_json(
+            &app.router,
+            Method::POST,
+            &path,
+            Some(json!({"sign_in_detected":false,"observed_screen":{}})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "live verification wins over stale input"
+        );
         // The fixture stands in for a person finishing the mock page's sign-in.
         completed_by_user.store(true, Ordering::SeqCst);
         let actions = format!("/devices/{id}/browser-actions");
@@ -2168,6 +2180,15 @@ async fn assert_browser_queue_gate(scenario: BrowserGateScenario) {
         })
         .await
         .unwrap();
+        // Clearing the DOM prompt does not release the human reservation.
+        let (status, _) = send_json(
+            &app.router,
+            Method::POST,
+            &actions,
+            Some(json!({"action_type":"click_selector","selector":{"css":"#submit"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
         let clicks_before = if scenario == BrowserGateScenario::BeforeClick {
             "Submissions: 0"
         } else {

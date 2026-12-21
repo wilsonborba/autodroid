@@ -3175,7 +3175,11 @@ impl QueueService {
 
         let mut req = req;
         let run = self.get_run(run_id).await?;
-        if req.observed_screen.is_none()
+        if req.target_gone != Some(true)
+            && let Some(verified) = self.verified_browser_resume(&run).await?
+        {
+            req.observed_screen = Some(verified);
+        } else if req.observed_screen.is_none()
             && let Some(live) = self.observe_device_context(&run).await
         {
             req.observed_screen = Some(live.observed_screen);
@@ -3717,7 +3721,12 @@ impl QueueService {
             ));
         }
 
-        if self.devices.is_some()
+        if req.target_gone != Some(true)
+            && let Some(verified) = self.verified_browser_resume(&run).await?
+        {
+            req.observed_screen = Some(verified);
+            req.sign_in_detected = Some(false);
+        } else if self.devices.is_some()
             && (req.observed_screen.is_none()
                 || (run.status == RunStatus::WaitingForSignIn && req.sign_in_detected.is_none()))
             && let Some(live) = self.observe_device_context(&run).await
@@ -4182,6 +4191,40 @@ impl QueueService {
         Ok(event)
     }
 
+    // A caller's cached observation cannot prove that a live browser prompt was cleared.
+    async fn verified_browser_resume(&self, run: &Run) -> Result<Option<Value>, QueueError> {
+        if !run
+            .reserved_device_id
+            .as_deref()
+            .or(run.device_id.as_deref())
+            .is_some_and(is_browser)
+        {
+            return Ok(None);
+        }
+        let live = self.observe_device_context(run).await.ok_or_else(|| {
+            QueueError::conflict(
+                "browser_unavailable",
+                "Cannot verify the current browser screen.",
+                None,
+            )
+        })?;
+        if live.sign_in_detected {
+            return Err(QueueError::conflict(
+                "sign_in_still_required",
+                "Complete verification in the browser before resuming.",
+                None,
+            ));
+        }
+        if live.observed_screen["gate"] == "waiting_for_decision" {
+            return Err(QueueError::conflict(
+                "browser_decision_required",
+                "Resolve the visible browser prompt before resuming.",
+                None,
+            ));
+        }
+        Ok(Some(live.observed_screen))
+    }
+
     async fn observe_device_context(&self, run: &Run) -> Option<ObservedDeviceSnapshot> {
         let devices = self.devices.as_ref()?;
         let device_id = run
@@ -4209,7 +4252,7 @@ impl QueueService {
                 .map(|m| m.screen.id);
             return Some(ObservedDeviceSnapshot {
                 sign_in_detected: snap.metadata["gate"] == "waiting_for_sign_in",
-                observed_screen: json!({"package_name":snap.package_name, "screen_id":screen_id,"fingerprint":fingerprint,"ui_text":ui_text}),
+                observed_screen: json!({"package_name":snap.package_name, "screen_id":screen_id,"fingerprint":fingerprint,"ui_text":ui_text,"gate":snap.metadata["gate"]}),
             });
         }
         let action_req = DeviceActionRequest {
