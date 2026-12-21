@@ -2276,12 +2276,13 @@ async fn browser_flow_continues_on_the_declared_origin_after_redirect() {
     )
     .await;
     assert_eq!(snapshot["data"]["screen"]["package_name"], landing_origin);
+    let expected_echo = json!(exact).to_string();
     assert!(
         snapshot["data"]["screen"]["elements"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["text"] == json!(exact).to_string())
+            .any(|e| e["text"].as_str() == Some(expected_echo.as_str()))
     );
     let (status,decision) = send_json(&app.router,Method::POST,&format!("/devices/{id}/browser-actions"),Some(json!({"action_type":"click_selector","selector":{"css":"#submit-screening"},"params":{"expected_origin":landing_origin}}))).await;
     assert!(status.is_success(), "{decision}");
