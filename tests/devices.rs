@@ -1,3 +1,6 @@
+#[path = "devices/telemetry.rs"]
+mod telemetry;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -38,6 +41,7 @@ struct MockState {
     connect_result: Option<AdbConnectResult>,
     pair_error: Option<AdbError>,
     executed_actions: Vec<(String, String)>,
+    reject_type_text: bool,
 }
 
 #[derive(Clone, Default)]
@@ -147,6 +151,12 @@ impl AdbClient for MockAdbClient {
     ) -> BoxFuture<'a, Result<AdbActionOutput, AdbError>> {
         let name = action.action_name().to_owned();
         let endpoint_owned = endpoint.to_owned();
+        if self.state.lock().expect("lock").reject_type_text
+            && let AdbAction::TypeText { text } = action
+        {
+            let reason = format!("fixture rejected input {text}");
+            return Box::pin(async move { Err(AdbError::CommandFailed { reason }) });
+        }
         let action_cloned = action.clone();
         self.state
             .lock()
@@ -330,6 +340,10 @@ async fn setup_test_app() -> TestApp {
 }
 
 async fn setup_devices(browser_enabled: bool) -> TestApp {
+    setup_devices_with_pg(browser_enabled, None).await
+}
+
+async fn setup_devices_with_pg(browser_enabled: bool, test_port: Option<u16>) -> TestApp {
     let temp = TempDir::new().expect("temp dir");
     let db_path = temp.path().join("devices_test.db");
     let mut env = HashMap::new();
@@ -341,8 +355,11 @@ async fn setup_devices(browser_enabled: bool) -> TestApp {
         "AUTODROID_BROWSER_ENABLED".to_owned(),
         browser_enabled.to_string(),
     );
+    if let Some(port) = test_port {
+        env.insert("DATABASE_URL".into(), format!("postgresql://postgres:fixture@127.0.0.1:{port}/autodroid_telemetry_test"));
+    }
     let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
-    let db = DbPool::connect(&settings).await.expect("connect sqlite");
+    let db = DbPool::connect(&settings).await.expect("connect to isolated test database");
     let adb = MockAdbClient::new();
     let emu = MockEmulatorManager::new(
         HostCapacity {

@@ -88,6 +88,40 @@ Set `browser_profile_root` or `browser_upload_root` to change these directories.
 paths resolve from the engine working directory. Keep the upload root separate from the
 profile root. Each host runs the native build of the same Rust engine.
 
+## Track a caller-driven session
+
+Create a session with `POST /runs/external` and a JSON object. The response contains
+`data.run_id`. Supply that ID on each Android or browser action to group the steps.
+For example, the following request to `POST /devices/{device_id}/actions` records an
+Android step using the two snapshots provided by the caller.
+
+```json
+{
+  "run_id": "RUN_ID_FROM_CREATE",
+  "step_name": "enter search term",
+  "action": {"type": "type_text", "text": "example"},
+  "package_name": "org.example",
+  "from_screen": {"package_name": "org.example", "elements": []},
+  "to_screen": {"package_name": "org.example", "elements": []},
+  "redact_input": true
+}
+```
+
+For a CDP target, use the same tracking fields with its usual `action_type`, `selector`
+and `params`. The action response includes `step_id` when correlated. To add a milestone,
+post an `event_type`, a `message` and optional JSON `payload` to `/runs/{run_id}/events`.
+Use `run_step_id` to attach it to a step. Finish with `POST /runs/{run_id}/complete`
+and `{"status":"completed"}`. Explicit cancellation or failure can close an interrupted
+session. The recorded outcome of a still-running command is then unknown.
+
+Use `GET /telemetry/actions?run_id=...` for step details, `GET /telemetry/summary`
+for grouped metrics, and `GET /telemetry/export.ndjson?run_id=...` for one JSON record
+per line. Each line contains `type` and `data`. Caller applications can join their
+own results on `run_id`. An action without a run ID retains its existing behavior.
+Input redaction applies to the marked action. Run inputs, caller-written events and
+completion results are separate payloads. Keep credentials out of those fields.
+See [the interactive execution OpenAPI contract](openapi.json) for fields and filters.
+
 ## Guided Installation and Removal
 
 Run the guided installer on Linux, macOS, or FreeBSD:

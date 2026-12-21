@@ -16,6 +16,13 @@ pub fn router(state: AppState) -> Router {
             local_engine_guard,
         ));
 
+    let telemetry = super::telemetry_routes::routes()
+        .merge(queue_routes::external_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            super::external_engine_guard,
+        ));
+
     let operations = device_routes::routes()
         .merge(queue_routes::routes())
         .merge(flow_routes::routes());
@@ -33,6 +40,7 @@ pub fn router(state: AppState) -> Router {
 
     base_public_routes()
         .merge(guarded_local_routes)
+        .merge(telemetry)
         .merge(operations)
         .fallback(fallback_not_found)
         .with_state(state)

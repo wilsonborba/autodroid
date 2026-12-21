@@ -1,3 +1,4 @@
+mod external;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -175,7 +176,7 @@ fn parse_decision_options_val(val: &Value) -> Vec<DecisionOption> {
 }
 
 fn run_select_cols_sqlite() -> &'static str {
-    "id, user_uuid_id, flow_id, input_set_id, device_id, device_group_id, \
+    "id, is_external, metadata_json, user_uuid_id, flow_id, input_set_id, device_id, device_group_id, \
      target_device_ids_json, target_group_ids_json, allocation_mode, status, \
      priority, trigger_source, input_payload_json, result_json, error_code, \
      error_message, auto_continue_after_disconnect, account_check_json, \
@@ -201,6 +202,10 @@ fn run_from_sqlite_row(row: &SqliteRow) -> Result<Run, QueueError> {
     let pause_requested: i64 = row.try_get("pause_requested")?;
 
     Ok(Run {
+        is_external: row.try_get("is_external")?,
+        metadata: row
+            .try_get::<Option<sqlx::types::Json<Value>>, _>("metadata_json")?
+            .map(|v| v.0),
         id: row.try_get("id")?,
         user_uuid_id: row.try_get("user_uuid_id")?,
         flow_id: row.try_get("flow_id")?,
@@ -262,6 +267,10 @@ fn run_from_pg_row(row: &PgRow) -> Result<Run, QueueError> {
     let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
     Ok(Run {
+        is_external: row.try_get("is_external")?,
+        metadata: row
+            .try_get::<Option<sqlx::types::Json<Value>>, _>("metadata_json")?
+            .map(|v| v.0),
         id: row.try_get("id")?,
         user_uuid_id: row.try_get("user_uuid_id")?,
         flow_id: row.try_get("flow_id")?,
@@ -307,12 +316,17 @@ fn run_from_pg_row(row: &PgRow) -> Result<Run, QueueError> {
 }
 
 fn step_from_sqlite_row(row: &SqliteRow) -> Result<RunStep, QueueError> {
-    let intent_raw: Option<String> = row.try_get("intent_json")?;
-    let output_raw: Option<String> = row.try_get("output_json")?;
     let observed_raw: Option<String> = row.try_get("observed_screen_json")?;
     let repeatable: i64 = row.try_get("repeatable")?;
 
+    let intent: Option<Value> = row
+        .try_get::<Option<sqlx::types::Json<Value>>, _>("intent_json")?
+        .map(|v| v.0);
+    let output: Option<Value> = row
+        .try_get::<Option<sqlx::types::Json<Value>>, _>("output_json")?
+        .map(|v| v.0);
     Ok(RunStep {
+        telemetry: external::step_fields(intent.as_ref(), output.as_ref()),
         id: row.try_get("id")?,
         run_id: row.try_get("run_id")?,
         flow_step_id: row.try_get("flow_step_id")?,
@@ -321,8 +335,8 @@ fn step_from_sqlite_row(row: &SqliteRow) -> Result<RunStep, QueueError> {
         status: row.try_get("status")?,
         attempt: row.try_get("attempt")?,
         screen_id: row.try_get("screen_id")?,
-        intent: intent_raw.and_then(|s| serde_json::from_str(&s).ok()),
-        output: output_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        intent,
+        output,
         outcome_kind: row.try_get("outcome_kind")?,
         repeatable: repeatable != 0,
         duration_ms: row.try_get("duration_ms")?,
@@ -343,7 +357,14 @@ fn step_from_pg_row(row: &PgRow) -> Result<RunStep, QueueError> {
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
+    let intent: Option<Value> = row
+        .try_get::<Option<sqlx::types::Json<Value>>, _>("intent_json")?
+        .map(|v| v.0);
+    let output: Option<Value> = row
+        .try_get::<Option<sqlx::types::Json<Value>>, _>("output_json")?
+        .map(|v| v.0);
     Ok(RunStep {
+        telemetry: external::step_fields(intent.as_ref(), output.as_ref()),
         id: row.try_get("id")?,
         run_id: row.try_get("run_id")?,
         flow_step_id: row.try_get("flow_step_id")?,
@@ -352,8 +373,8 @@ fn step_from_pg_row(row: &PgRow) -> Result<RunStep, QueueError> {
         status: row.try_get("status")?,
         attempt: row.try_get::<i32, _>("attempt")? as i64,
         screen_id: row.try_get("screen_id")?,
-        intent: row.try_get("intent_json")?,
-        output: row.try_get("output_json")?,
+        intent,
+        output,
         outcome_kind: row.try_get("outcome_kind")?,
         repeatable: row.try_get("repeatable")?,
         duration_ms: row.try_get("duration_ms")?,
@@ -1039,7 +1060,7 @@ impl QueueService {
 
         match &self.db {
             DbPool::Sqlite(pool) => {
-                let rows = sqlx::query("SELECT status, COUNT(*) as cnt FROM runs GROUP BY status")
+                let rows = sqlx::query("SELECT status, COUNT(*) as cnt FROM runs WHERE NOT is_external GROUP BY status")
                     .fetch_all(pool)
                     .await?;
                 for row in rows {
@@ -1055,7 +1076,7 @@ impl QueueService {
                 .await?;
             }
             DbPool::Postgres(pool) => {
-                let rows = sqlx::query("SELECT status, COUNT(*) as cnt FROM runs GROUP BY status")
+                let rows = sqlx::query("SELECT status, COUNT(*) as cnt FROM runs WHERE NOT is_external GROUP BY status")
                     .fetch_all(pool)
                     .await?;
                 for row in rows {
@@ -1591,6 +1612,23 @@ impl QueueService {
     }
 
     pub async fn list_runs(&self, query: ListRunsQuery) -> Result<Vec<Run>, QueueError> {
+        self.list_runs_scoped(query, None, false).await
+    }
+
+    pub async fn list_runs_for(
+        &self,
+        query: ListRunsQuery,
+        user: Option<&str>,
+    ) -> Result<Vec<Run>, QueueError> {
+        self.list_runs_scoped(query, user, true).await
+    }
+
+    async fn list_runs_scoped(
+        &self,
+        query: ListRunsQuery,
+        user: Option<&str>,
+        include_external: bool,
+    ) -> Result<Vec<Run>, QueueError> {
         let limit = query.limit.unwrap_or(100).clamp(1, 500);
         let offset = query.offset.unwrap_or(0).max(0);
 
@@ -1600,6 +1638,15 @@ impl QueueService {
                     "SELECT {} FROM runs WHERE 1=1",
                     run_select_cols_sqlite()
                 ));
+                if !include_external {
+                    qb.push(" AND NOT is_external");
+                } else if let Some(owner) = user {
+                    qb.push(" AND (NOT is_external OR user_uuid_id = ")
+                        .push_bind(owner)
+                        .push(")");
+                } else {
+                    qb.push(" AND (NOT is_external OR user_uuid_id IS NULL)");
+                }
                 if let Some(ref s) = query.status {
                     qb.push(" AND status = ").push_bind(s);
                 }
@@ -1626,6 +1673,15 @@ impl QueueService {
                     "SELECT {} FROM runs WHERE 1=1",
                     run_select_cols_sqlite()
                 ));
+                if !include_external {
+                    qb.push(" AND NOT is_external");
+                } else if let Some(owner) = user {
+                    qb.push(" AND (NOT is_external OR user_uuid_id = ")
+                        .push_bind(owner)
+                        .push(")");
+                } else {
+                    qb.push(" AND (NOT is_external OR user_uuid_id IS NULL)");
+                }
                 if let Some(ref s) = query.status {
                     qb.push(" AND status = ").push_bind(s);
                 }
@@ -1869,7 +1925,7 @@ impl QueueService {
                 // A device cannot run if it already has an active or reserved run.
                 let busy_count: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM runs WHERE \
-                     (status = 'running' AND (device_id = ? OR reserved_device_id = ?)) \
+                     (NOT is_external AND status = 'running' AND (device_id = ? OR reserved_device_id = ?)) \
                      OR (status IN ('waiting_for_sign_in', 'waiting_for_decision', 'paused_unknown_outcome') \
                          AND reserved_device_id = ?)",
                 )
@@ -1883,7 +1939,7 @@ impl QueueService {
                 }
 
                 let sql = format!(
-                    "SELECT {} FROM runs WHERE status = 'queued' AND claimed_by_worker IS NULL \
+                    "SELECT {} FROM runs WHERE NOT is_external AND status = 'queued' AND claimed_by_worker IS NULL \
                      ORDER BY priority DESC, created_at ASC, rowid ASC",
                     run_select_cols_sqlite()
                 );
@@ -1989,7 +2045,7 @@ impl QueueService {
 
         let busy_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM runs WHERE \
-             (status = 'running' AND (device_id = $1 OR reserved_device_id = $1)) \
+             (NOT is_external AND status = 'running' AND (device_id = $1 OR reserved_device_id = $1)) \
              OR (status IN ('waiting_for_sign_in', 'waiting_for_decision', 'paused_unknown_outcome') \
                  AND reserved_device_id = $1)",
         )
@@ -2002,7 +2058,7 @@ impl QueueService {
         }
 
         let sql = format!(
-            "SELECT {} FROM runs WHERE status = 'queued' AND claimed_by_worker IS NULL \
+            "SELECT {} FROM runs WHERE NOT is_external AND status = 'queued' AND claimed_by_worker IS NULL \
              ORDER BY priority DESC, created_at ASC, id ASC FOR UPDATE SKIP LOCKED",
             run_select_cols_sqlite()
         );
@@ -4064,7 +4120,7 @@ impl QueueService {
             DbPool::Sqlite(pool) => {
                 let rows = sqlx::query(
                     "SELECT id, heartbeat_at, updated_at, started_at, claimed_at, created_at \
-                     FROM runs WHERE status = 'running'",
+                     FROM runs WHERE NOT is_external AND status = 'running'",
                 )
                 .fetch_all(pool)
                 .await?;
@@ -4097,7 +4153,7 @@ impl QueueService {
             }
             DbPool::Postgres(pool) => {
                 sqlx::query_scalar(
-                    "SELECT id FROM runs WHERE status = 'running' AND ( \
+                    "SELECT id FROM runs WHERE NOT is_external AND status = 'running' AND ( \
                         (heartbeat_at IS NOT NULL AND heartbeat_at <= $1) \
                         OR (heartbeat_at IS NULL AND COALESCE(updated_at, started_at, claimed_at, created_at) <= $1) \
                      )",
@@ -4256,6 +4312,10 @@ impl QueueService {
             });
         }
         let action_req = DeviceActionRequest {
+            run_id: None,
+            step_name: None,
+            metadata: None,
+            redact_input: false,
             action: AdbAction::DumpHierarchy,
             package_name: run.current_app.clone(),
             from_screen: None,
@@ -4351,6 +4411,10 @@ impl QueueService {
             }
             if let Some(action) = restore_step_to_adb_action(step, run.current_app.as_deref()) {
                 let req = DeviceActionRequest {
+                    run_id: None,
+                    step_name: None,
+                    metadata: None,
+                    redact_input: false,
                     action,
                     package_name: run.current_app.clone(),
                     from_screen: None,
