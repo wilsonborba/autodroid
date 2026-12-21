@@ -1,6 +1,6 @@
 [package]
 name = "autodroid"
-version = "2.3.0"
+version = "2.4.0"
 edition = "2024"
 authors = ["Wilson Borba <wilsonmatheuslimaborba@gmail.com>"]
 description = "AutoDroid v2 Rust backend: local device automation engine and Asodya cloud management API"
