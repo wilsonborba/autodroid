@@ -681,9 +681,29 @@ fn step_to_adb_action(
         "type_text" => Some(AdbAction::TypeText {
             text: str_param("text").unwrap_or_default(),
         }),
+        "clear_text" => Some(AdbAction::ClearText),
         "keyevent" => Some(AdbAction::Keyevent {
             keycode: str_param("keycode").unwrap_or_else(|| "KEYCODE_ENTER".to_owned()),
         }),
+        "keycombination" => {
+            let keycodes = params
+                .get("keycodes")
+                .or_else(|| selector.get("keycodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .or_else(|| item.as_i64().map(|n| n.to_string()))
+                        })
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            Some(AdbAction::Keycombination { keycodes })
+        }
         "back" => Some(AdbAction::Back),
         "home" => Some(AdbAction::Home),
         "recents" => Some(AdbAction::Recents),
@@ -696,6 +716,14 @@ fn step_to_adb_action(
         }),
         "list_apps" => Some(AdbAction::ListApps {
             include_system: params.get("include_system").and_then(|v| v.as_bool()),
+        }),
+        "push_file" => Some(AdbAction::PushFile {
+            local_path: str_param("local_path").unwrap_or_default(),
+            remote_path: str_param("remote_path").unwrap_or_default(),
+            scan_media: params
+                .get("scan_media")
+                .or_else(|| selector.get("scan_media"))
+                .and_then(|v| v.as_bool()),
         }),
         "dump_hierarchy" => Some(AdbAction::DumpHierarchy),
         "screen_capture" => Some(AdbAction::ScreenCapture),

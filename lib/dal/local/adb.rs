@@ -163,8 +163,12 @@ pub enum AdbAction {
     TypeText {
         text: String,
     },
+    ClearText,
     Keyevent {
         keycode: String,
+    },
+    Keycombination {
+        keycodes: Vec<String>,
     },
     Back,
     Home,
@@ -181,6 +185,12 @@ pub enum AdbAction {
         #[serde(default)]
         include_system: Option<bool>,
     },
+    PushFile {
+        local_path: String,
+        remote_path: String,
+        #[serde(default)]
+        scan_media: Option<bool>,
+    },
     DumpHierarchy,
     ScreenCapture,
 }
@@ -194,13 +204,16 @@ impl AdbAction {
             Self::Swipe { .. } => "swipe",
             Self::Drag { .. } => "drag",
             Self::TypeText { .. } => "type_text",
+            Self::ClearText => "clear_text",
             Self::Keyevent { .. } => "keyevent",
+            Self::Keycombination { .. } => "keycombination",
             Self::Back => "back",
             Self::Home => "home",
             Self::Recents => "recents",
             Self::LaunchApp { .. } => "launch_app",
             Self::StopApp { .. } => "stop_app",
             Self::ListApps { .. } => "list_apps",
+            Self::PushFile { .. } => "push_file",
             Self::DumpHierarchy => "dump_hierarchy",
             Self::ScreenCapture => "screen_capture",
         }
@@ -389,6 +402,22 @@ impl CommandAdbClient {
         let mut full = vec!["-s".to_owned(), endpoint.to_owned()];
         full.extend(args);
         self.run_text(&full).await
+    }
+
+    async fn is_adb_keyboard_installed(&self, endpoint: &str) -> bool {
+        let args = vec![
+            "shell".to_owned(),
+            "pm".to_owned(),
+            "list".to_owned(),
+            "packages".to_owned(),
+            "com.android.adbkeyboard".to_owned(),
+        ];
+        match self.run_device_args(endpoint, args).await {
+            Ok(out) => parse_package_list(&out)
+                .iter()
+                .any(|pkg| pkg == "com.android.adbkeyboard"),
+            Err(_) => false,
+        }
     }
 }
 
@@ -668,6 +697,134 @@ impl AdbClient for CommandAdbClient {
                         ..Default::default()
                     })
                 }
+                AdbAction::ClearText => {
+                    let select_all = vec![
+                        "shell".to_owned(),
+                        "input".to_owned(),
+                        "keycombination".to_owned(),
+                        "113".to_owned(),
+                        "29".to_owned(),
+                    ];
+                    self.run_device_args(endpoint, select_all).await?;
+                    let delete = vec![
+                        "shell".to_owned(),
+                        "input".to_owned(),
+                        "keyevent".to_owned(),
+                        "KEYCODE_DEL".to_owned(),
+                    ];
+                    self.run_device_args(endpoint, delete).await?;
+                    Ok(AdbActionOutput {
+                        action: action_name,
+                        success: true,
+                        ..Default::default()
+                    })
+                }
+                AdbAction::TypeText { text } => {
+                    if text.is_empty() {
+                        return Err(AdbError::InvalidInput {
+                            reason: "text must not be empty".to_owned(),
+                        });
+                    }
+
+                    let use_b64 = if !text.is_ascii() {
+                        if !self.is_adb_keyboard_installed(endpoint).await {
+                            return Err(AdbError::CommandFailed {
+                                reason: "Non-ASCII text (such as Thai or accented Latin) requires com.android.adbkeyboard installed and enabled on the device so characters are never silently dropped or corrupted.".to_owned(),
+                            });
+                        }
+                        true
+                    } else {
+                        text.len() > 24 && self.is_adb_keyboard_installed(endpoint).await
+                    };
+
+                    if use_b64 {
+                        let b64 = base64_encode(text.as_bytes());
+                        let args = vec![
+                            "shell".to_owned(),
+                            "am".to_owned(),
+                            "broadcast".to_owned(),
+                            "-a".to_owned(),
+                            "ADB_INPUT_B64".to_owned(),
+                            "--es".to_owned(),
+                            "msg".to_owned(),
+                            b64,
+                        ];
+                        let stdout = self.run_device_args(endpoint, args).await?;
+                        return Ok(AdbActionOutput {
+                            action: action_name,
+                            success: true,
+                            stdout: clean_optional(stdout),
+                            ..Default::default()
+                        });
+                    }
+
+                    let chunks = split_ascii_chunks(text, 12);
+                    let mut last_stdout = None;
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        if idx > 0 {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                        }
+                        let args = vec![
+                            "shell".to_owned(),
+                            "input".to_owned(),
+                            "text".to_owned(),
+                            escape_adb_text(chunk),
+                        ];
+                        let stdout = self.run_device_args(endpoint, args).await?;
+                        if let Some(cleaned) = clean_optional(stdout) {
+                            last_stdout = Some(cleaned);
+                        }
+                    }
+                    Ok(AdbActionOutput {
+                        action: action_name,
+                        success: true,
+                        stdout: last_stdout,
+                        ..Default::default()
+                    })
+                }
+                AdbAction::PushFile {
+                    local_path,
+                    remote_path,
+                    scan_media,
+                } => {
+                    let (local, remote) = validate_push_paths(local_path, remote_path)?;
+                    let file_len = std::fs::metadata(&local)
+                        .map_err(|err| AdbError::InvalidInput {
+                            reason: format!(
+                                "failed to read metadata for '{}': {err}",
+                                local.display()
+                            ),
+                        })
+                        .map(|meta| usize::try_from(meta.len()).unwrap_or(usize::MAX))?;
+                    let push_args = vec![
+                        "push".to_owned(),
+                        local.to_string_lossy().into_owned(),
+                        remote.clone(),
+                    ];
+                    let stdout = self.run_device_args(endpoint, push_args).await?;
+                    if scan_media.unwrap_or(true)
+                        && (remote.starts_with("/sdcard/")
+                            || remote.starts_with("/storage/emulated/0/"))
+                    {
+                        let scan_args = vec![
+                            "shell".to_owned(),
+                            "am".to_owned(),
+                            "broadcast".to_owned(),
+                            "-a".to_owned(),
+                            "android.intent.action.MEDIA_SCANNER_SCAN_FILE".to_owned(),
+                            "-d".to_owned(),
+                            format!("file://{remote}"),
+                        ];
+                        self.run_device_args(endpoint, scan_args).await?;
+                    }
+                    Ok(AdbActionOutput {
+                        action: action_name,
+                        success: true,
+                        stdout: clean_optional(stdout),
+                        byte_length: Some(file_len),
+                        ..Default::default()
+                    })
+                }
                 other => {
                     let args = build_action_args(other)?;
                     let stdout = self.run_device_args(endpoint, args).await?;
@@ -939,6 +1096,13 @@ pub fn build_action_args(action: &AdbAction) -> Result<Vec<String>, AdbError> {
                 escape_adb_text(text),
             ]
         }
+        AdbAction::ClearText => vec![
+            "shell".to_owned(),
+            "input".to_owned(),
+            "keycombination".to_owned(),
+            "113".to_owned(),
+            "29".to_owned(),
+        ],
         AdbAction::Keyevent { keycode } => {
             let code = keycode.trim();
             validate_identifier(code, "keycode")?;
@@ -948,6 +1112,24 @@ pub fn build_action_args(action: &AdbAction) -> Result<Vec<String>, AdbError> {
                 "keyevent".to_owned(),
                 code.to_owned(),
             ]
+        }
+        AdbAction::Keycombination { keycodes } => {
+            if !(2..=6).contains(&keycodes.len()) {
+                return Err(AdbError::InvalidInput {
+                    reason: "keycombination requires between 2 and 6 keycodes".to_owned(),
+                });
+            }
+            let mut cmd = vec![
+                "shell".to_owned(),
+                "input".to_owned(),
+                "keycombination".to_owned(),
+            ];
+            for raw in keycodes {
+                let code = raw.trim();
+                validate_identifier(code, "keycode")?;
+                cmd.push(code.to_owned());
+            }
+            cmd
         }
         AdbAction::Back => vec![
             "shell".to_owned(),
@@ -1016,6 +1198,11 @@ pub fn build_action_args(action: &AdbAction) -> Result<Vec<String>, AdbError> {
             }
             cmd
         }
+        AdbAction::PushFile { .. } => {
+            return Err(AdbError::InvalidInput {
+                reason: "push_file must be executed directly via execute_action".to_owned(),
+            });
+        }
         AdbAction::DumpHierarchy => vec![
             "exec-out".to_owned(),
             "uiautomator".to_owned(),
@@ -1029,6 +1216,77 @@ pub fn build_action_args(action: &AdbAction) -> Result<Vec<String>, AdbError> {
         ],
     };
     Ok(args)
+}
+
+pub fn split_ascii_chunks(raw: &str, max_len: usize) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = max_len.max(1);
+    let chars: Vec<char> = raw.chars().collect();
+    chars
+        .chunks(chunk_size)
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+pub fn validate_push_paths(
+    local_path: &str,
+    remote_path: &str,
+) -> Result<(PathBuf, String), AdbError> {
+    if local_path.trim().is_empty() || local_path.contains('\0') {
+        return Err(AdbError::InvalidInput {
+            reason: "local_path must be non-empty and must not contain NUL bytes".to_owned(),
+        });
+    }
+    let local = PathBuf::from(local_path);
+    if !local.exists() {
+        return Err(AdbError::InvalidInput {
+            reason: format!("local_path '{local_path}' does not exist"),
+        });
+    }
+    if !local.is_file() {
+        return Err(AdbError::InvalidInput {
+            reason: format!("local_path '{local_path}' must be a regular file"),
+        });
+    }
+
+    if remote_path.is_empty() || remote_path.contains('\0') {
+        return Err(AdbError::InvalidInput {
+            reason: "remote_path must be non-empty and must not contain NUL bytes".to_owned(),
+        });
+    }
+    if remote_path.chars().any(char::is_whitespace) {
+        return Err(AdbError::InvalidInput {
+            reason: "remote_path must not contain whitespace".to_owned(),
+        });
+    }
+    if remote_path.split('/').any(|part| part == "..") {
+        return Err(AdbError::InvalidInput {
+            reason: "remote_path must not contain '..' path components".to_owned(),
+        });
+    }
+    const SHELL_META_CHARS: &[char] = &[
+        ';', '&', '|', '`', '$', '\'', '"', '\\', '(', ')', '<', '>', '{', '}', '*', '?', '!', '#',
+        '~',
+    ];
+    if remote_path.chars().any(|c| SHELL_META_CHARS.contains(&c)) {
+        return Err(AdbError::InvalidInput {
+            reason: "remote_path contains forbidden shell metacharacters".to_owned(),
+        });
+    }
+    let allowed_prefix = remote_path.starts_with("/sdcard/")
+        || remote_path.starts_with("/storage/emulated/0/")
+        || remote_path.starts_with("/data/local/tmp/");
+    if !allowed_prefix {
+        return Err(AdbError::InvalidInput {
+            reason:
+                "remote_path must start with /sdcard/, /storage/emulated/0/, or /data/local/tmp/"
+                    .to_owned(),
+        });
+    }
+
+    Ok((local, remote_path.to_owned()))
 }
 
 pub fn escape_adb_text(raw: &str) -> String {
@@ -1169,5 +1427,207 @@ fn redact_pair_error(err: AdbError, pairing_code: &str) -> AdbError {
             reason: reason.replace(pairing_code, "[redacted]"),
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn split_ascii_chunks_handles_empty_short_boundary_and_long() {
+        assert!(split_ascii_chunks("", 12).is_empty());
+
+        assert_eq!(split_ascii_chunks("hello", 12), vec!["hello".to_owned()]);
+
+        let exact = "123456789012";
+        assert_eq!(exact.len(), 12);
+        assert_eq!(split_ascii_chunks(exact, 12), vec![exact.to_owned()]);
+
+        let over_one = "1234567890123";
+        assert_eq!(
+            split_ascii_chunks(over_one, 12),
+            vec!["123456789012".to_owned(), "3".to_owned()]
+        );
+
+        let long = "Hello AutoDroid! This is a long multi-sentence string for testing Wi-Fi ADB text chunking.";
+        let chunks = split_ascii_chunks(long, 12);
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| !c.is_empty() && c.chars().count() <= 12));
+        assert_eq!(chunks.concat(), long);
+    }
+
+    #[test]
+    fn validate_push_paths_enforces_local_and_remote_rules() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let file_path = dir.path().join("sample.jpg");
+        std::fs::write(&file_path, b"payload").expect("write temp file");
+        let local_str = file_path.to_string_lossy().into_owned();
+
+        // Valid remote prefixes
+        for remote in [
+            "/sdcard/Download/sample.jpg",
+            "/storage/emulated/0/Pictures/sample.jpg",
+            "/data/local/tmp/sample.bin",
+            "/sdcard/my..file.jpg",
+        ] {
+            let (local_out, remote_out) =
+                validate_push_paths(&local_str, remote).expect("valid push paths");
+            assert_eq!(local_out, file_path);
+            assert_eq!(remote_out, remote);
+        }
+
+        // Rejected remote prefixes and unsafe characters
+        for bad_remote in [
+            "",
+            "/system/etc/hosts",
+            "/data/data/com.example/file",
+            "/sdcard/../etc/passwd",
+            "/sdcard/sub/../file.jpg",
+            "/sdcard/with space.jpg",
+            "/sdcard/bad;rm.jpg",
+            "/sdcard/bad&cmd.jpg",
+            "/sdcard/bad|pipe.jpg",
+            "/sdcard/bad`tick`.jpg",
+            "/sdcard/bad$var.jpg",
+            "/sdcard/bad'quote.jpg",
+            "/sdcard/bad\"dquote.jpg",
+            "/sdcard/bad\\slash.jpg",
+            "/sdcard/bad(paren).jpg",
+            "/sdcard/bad<redir>.jpg",
+            "/sdcard/bad{brace}.jpg",
+            "/sdcard/bad*glob?.jpg",
+            "/sdcard/bad!bang#hash~tilde.jpg",
+            "/sdcard/nul\0byte.jpg",
+        ] {
+            assert!(
+                matches!(
+                    validate_push_paths(&local_str, bad_remote),
+                    Err(AdbError::InvalidInput { .. })
+                ),
+                "expected invalid remote path rejection for {bad_remote:?}"
+            );
+        }
+
+        // Rejected local paths
+        let missing = dir.path().join("does_not_exist.jpg");
+        assert!(matches!(
+            validate_push_paths(
+                &missing.to_string_lossy(),
+                "/sdcard/Download/sample.jpg"
+            ),
+            Err(AdbError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_push_paths(
+                &dir.path().to_string_lossy(),
+                "/sdcard/Download/sample.jpg"
+            ),
+            Err(AdbError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_push_paths("", "/sdcard/Download/sample.jpg"),
+            Err(AdbError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            validate_push_paths("bad\0path", "/sdcard/Download/sample.jpg"),
+            Err(AdbError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn keycombination_validation_accepts_2_to_6_and_rejects_invalid() {
+        let ok = AdbAction::Keycombination {
+            keycodes: vec![" 113 ".to_owned(), "29".to_owned()],
+        };
+        assert_eq!(ok.action_name(), "keycombination");
+        assert_eq!(
+            build_action_args(&ok).expect("valid keycombination"),
+            vec![
+                "shell".to_owned(),
+                "input".to_owned(),
+                "keycombination".to_owned(),
+                "113".to_owned(),
+                "29".to_owned(),
+            ]
+        );
+
+        let six = AdbAction::Keycombination {
+            keycodes: (1..=6).map(|i| format!("KEYCODE_{i}")).collect(),
+        };
+        assert!(build_action_args(&six).is_ok());
+
+        for bad_codes in [
+            vec![],
+            vec!["113".to_owned()],
+            (1..=7).map(|i| format!("KEYCODE_{i}")).collect(),
+            vec!["113".to_owned(), "29;rm".to_owned()],
+            vec!["113".to_owned(), "   ".to_owned()],
+        ] {
+            let act = AdbAction::Keycombination {
+                keycodes: bad_codes.clone(),
+            };
+            assert!(
+                matches!(build_action_args(&act), Err(AdbError::InvalidInput { .. })),
+                "expected error for {bad_codes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_text_and_push_file_serialization_and_metadata() {
+        let clear = AdbAction::ClearText;
+        assert_eq!(clear.action_name(), "clear_text");
+        let clear_json = serde_json::to_value(&clear).expect("serialize clear_text");
+        assert_eq!(clear_json, json!({ "type": "clear_text" }));
+        let clear_back: AdbAction =
+            serde_json::from_value(clear_json).expect("deserialize clear_text");
+        assert_eq!(clear_back, clear);
+        assert_eq!(
+            build_action_args(&clear).expect("build clear_text args"),
+            vec![
+                "shell".to_owned(),
+                "input".to_owned(),
+                "keycombination".to_owned(),
+                "113".to_owned(),
+                "29".to_owned(),
+            ]
+        );
+
+        let push = AdbAction::PushFile {
+            local_path: "/tmp/photo.jpg".to_owned(),
+            remote_path: "/sdcard/Download/photo.jpg".to_owned(),
+            scan_media: Some(false),
+        };
+        assert_eq!(push.action_name(), "push_file");
+        let push_json = serde_json::to_value(&push).expect("serialize push_file");
+        assert_eq!(
+            push_json,
+            json!({
+                "type": "push_file",
+                "local_path": "/tmp/photo.jpg",
+                "remote_path": "/sdcard/Download/photo.jpg",
+                "scan_media": false,
+            })
+        );
+        let push_default: AdbAction = serde_json::from_value(json!({
+            "type": "push_file",
+            "local_path": "/tmp/photo.jpg",
+            "remote_path": "/sdcard/Download/photo.jpg",
+        }))
+        .expect("deserialize push_file with default scan_media");
+        assert_eq!(
+            push_default,
+            AdbAction::PushFile {
+                local_path: "/tmp/photo.jpg".to_owned(),
+                remote_path: "/sdcard/Download/photo.jpg".to_owned(),
+                scan_media: None,
+            }
+        );
+        assert!(matches!(
+            build_action_args(&push),
+            Err(AdbError::InvalidInput { .. })
+        ));
     }
 }

@@ -485,8 +485,12 @@ emulator-5554\toffline product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 tra
         AdbAction::TypeText {
             text: "hi there".to_owned(),
         },
+        AdbAction::ClearText,
         AdbAction::Keyevent {
             keycode: "KEYCODE_ENTER".to_owned(),
+        },
+        AdbAction::Keycombination {
+            keycodes: vec!["113".to_owned(), "29".to_owned()],
         },
         AdbAction::Back,
         AdbAction::Home,
@@ -1850,4 +1854,105 @@ async fn discover_devices_preserves_last_connected_at_when_already_authorized() 
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].avd_name, "Pixel_8_API_35");
     assert_eq!(app.emu.stopped(), vec!["Pixel_8_API_35".to_owned()]);
+}
+
+#[tokio::test]
+async fn clear_text_keycombination_and_push_file_action_classification() {
+    let app = setup_test_app().await;
+
+    app.adb.set_devices(vec![DiscoveredAdbDevice {
+        endpoint: "USB-ACT-01".to_owned(),
+        transport_type: AdbTransportKind::Usb,
+        auth_state: AdbAuthState::Authorized,
+        model: Some("Pixel_8".to_owned()),
+        product: None,
+        device_name: None,
+        transport_id: Some("1".to_owned()),
+    }]);
+    app.adb.set_probe(
+        "USB-ACT-01",
+        DeviceIdentityProbe {
+            hardware_serial: Some("HW-ACT-01".to_owned()),
+            android_id: Some("aid-act-01".to_owned()),
+            manufacturer: Some("Google".to_owned()),
+            model: Some("Pixel_8".to_owned()),
+            android_version: Some("15".to_owned()),
+            sdk_int: Some(35),
+            is_emulator: false,
+            avd_name: None,
+        },
+    );
+
+    let (_, disc) = send_json(&app.router, Method::POST, "/devices/discover", None).await;
+    let dev_id = disc["data"]["devices"][0]["id"]
+        .as_str()
+        .expect("device id")
+        .to_owned();
+
+    // 1. push_file is non-interactive: must NOT trigger dump_hierarchy before or after.
+    let (status, push_res) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{dev_id}/actions"),
+        Some(json!({
+            "action": {
+                "type": "push_file",
+                "local_path": "/tmp/sample.jpg",
+                "remote_path": "/sdcard/Download/sample.jpg",
+                "scan_media": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(push_res["data"]["output"]["action"], "push_file");
+    assert_eq!(
+        app.adb.executed_actions(),
+        vec![("USB-ACT-01".to_owned(), "push_file".to_owned())]
+    );
+
+    // 2. clear_text is interactive: triggers dump_hierarchy before and after.
+    let (status, clear_res) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{dev_id}/actions"),
+        Some(json!({ "action": { "type": "clear_text" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clear_res["data"]["output"]["action"], "clear_text");
+    let actions = app.adb.executed_actions();
+    assert_eq!(
+        &actions[1..],
+        &[
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+            ("USB-ACT-01".to_owned(), "clear_text".to_owned()),
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+        ]
+    );
+
+    // 3. keycombination is interactive: triggers dump_hierarchy before and after.
+    let (status, combo_res) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{dev_id}/actions"),
+        Some(json!({
+            "action": {
+                "type": "keycombination",
+                "keycodes": ["113", "29"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(combo_res["data"]["output"]["action"], "keycombination");
+    let actions = app.adb.executed_actions();
+    assert_eq!(
+        &actions[4..],
+        &[
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+            ("USB-ACT-01".to_owned(), "keycombination".to_owned()),
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+        ]
+    );
 }
