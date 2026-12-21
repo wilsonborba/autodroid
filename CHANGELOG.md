@@ -1,6 +1,110 @@
 # Changelog
 
 
+## v2.4.0 - 2026-12-21
+
+
+### Bug Fixes
+
+- Protect engine operations from browser-originated requests
+
+- Pause before submitting unanswered screening questions (#98)
+
+- Flush managed profiles during graceful engine shutdown
+
+- Respect human reservations and stop flows on verification gates (#98)
+
+- Verify live browser gates before returning control (#98)
+
+- Isolate browser reconfiguration from existing engine settings (#100)
+
+- Suggest system browser when desktop policy limits dedicated Chrome (#100)
+
+- Wait for clean profile shutdown and report forced termination (#100)
+
+- Preserve JSON scalar metadata across storage engines (#102)
+
+
+### Chores
+
+- Back-merge v2.3.0 from main to development
+
+- Back-merge v2.2.0 from main to feature/main
+
+- Align browser development with published v2.3.0
+
+- Promote feature/main to development for v2.4.0
+
+
+### Documentation
+
+- Describe profile setup and local action API
+
+- Explain saved-flow origins and navigation replay
+
+- Clarify snapshot scope and observed outcome
+
+- Describe guided and unattended browser setup (#100)
+
+- Clarify desktop access over SSH (#100)
+
+- Show caller-driven tracing and export workflow (#102)
+
+
+### Features
+
+- Configure managed profiles and upload directory
+
+- Confine browser-enabled engine operations to trusted callers
+
+- Manage isolated Chromium profiles and DOM actions over CDP (#98)
+
+- Integrate browser profiles with device actions, flows and queue (#98)
+
+- Verify browser control with the engine adapter (#100)
+
+- Detect Chromium and stage verified stable Chrome builds (#100)
+
+- Guide optional browser setup and verify control before enabling (#100)
+
+- Query grouped action metrics and stream scoped exports (#102)
+
+- Document external sessions and verify end-to-end traces (#102)
+
+- Guard and correlate direct actions with redacted telemetry (#102)
+
+- Track external runs and serialize action lifecycle updates (#102)
+
+
+### Tests
+
+- Run headed browser fixtures on Linux and macOS
+
+- Cover persistent targets and queued human handoff
+
+- Exercise profile dispatch on both native hosts
+
+- Verify browser resume executes each click exactly once
+
+- Check browser flow and queue APIs in native CI
+
+- Validate external origin flow and screening choices
+
+- Compare the form echo without repeated allocations
+
+- Verify browser modes and native first control (#100)
+
+- Retain disabled state after unsuccessful checks (#100)
+
+- Verify dedicated Linux browser and diagnose restricted runners (#100)
+
+- Verify persisted cookies on fresh same-site requests (#100)
+
+- Verify ownership, request guards and inclusive time bounds (#102)
+
+- Verify adapter errors and PostgreSQL parity (#102)
+
+
 ## v2.3.0 - 2026-12-21
 
 
