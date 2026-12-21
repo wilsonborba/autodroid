@@ -11,6 +11,7 @@ pub fn router(state: AppState) -> Router {
     let guarded_local_routes = Router::new()
         .route("/logs/stream", get(logs_stream_handler))
         .merge(engine_cloud_routes::routes())
+        .merge(super::telemetry_routes::routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             local_engine_guard,
