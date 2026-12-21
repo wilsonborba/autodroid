@@ -1,0 +1,90 @@
+name: Browser targets
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/browser-targets.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'lib/**'
+      - 'migrations/**'
+      - 'tests/**'
+      - 'scripts/**'
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test with a visible Chromium window on Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --test devices registered_browser_profile
+          xvfb-run -a cargo test --locked --test browser_targets -- --ignored --nocapture
+          xvfb-run -a cargo test --locked --test devices browser_ -- --ignored --nocapture
+      - name: Test with a visible Chromium window on macOS
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --locked --test devices registered_browser_profile
+          cargo test --locked --test browser_targets -- --ignored --nocapture
+          cargo test --locked --test devices browser_ -- --ignored --nocapture
+
+      - name: Check external run tracking and execution telemetry
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          cargo test --locked --test external_runs --test telemetry_metrics
+          cargo test --locked --test devices telemetry::external_android_trace_redacts_sensitive_input -- --exact
+
+      - name: Verify packaged installer with a real browser
+        shell: bash
+        env:
+          RUNNER_IMAGE: ${{ matrix.os }}
+        run: |
+          cargo test --locked --test installer browser_install
+          cargo build --locked --bin autodroid-engine
+          setup="$RUNNER_TEMP/browser-installer-package"
+          mkdir -p "$setup/scripts" "$setup/bin" "$setup/tools"
+          cp scripts/*.sh "$setup/scripts/"
+          cp target/debug/autodroid-engine "$setup/bin/"
+          printf '%s\n' '#!/bin/sh' 'case "$1" in version) echo "Android Debug Bridge version 1.0.41";; *) echo "pair HOST[:PORT] [PAIRING_CODE]";; esac' > "$setup/tools/adb"
+          chmod +x "$setup/tools/adb"
+          export PATH="$setup/tools:$PATH"
+          display=()
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            display=(xvfb-run -a)
+            chrome="$(command -v google-chrome)"
+          else
+            chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          fi
+          for mode in reuse managed; do
+            options=(--browser-mode "$mode")
+            if [[ "$mode" == reuse ]]; then options+=(--browser-path "$chrome"); fi
+            if "${display[@]}" bash "$setup/scripts/install.sh" --non-interactive --skip-udev \
+              --adb-mode reuse --install-dir "$setup/install-$mode" --config-dir "$setup/config-$mode" "${options[@]}"; then
+              grep -Fx 'browser_enabled=true' "$setup/config-$mode/engine.conf"
+              continue
+            fi
+            # Only this runner may reject a separately downloaded binary under
+            # its stock sandbox policy. Confirm the browser's own startup error.
+            [[ "$RUNNER_IMAGE" == ubuntu-latest && "$mode" == managed ]] || exit 1
+            managed="$(find "$setup/install-managed/bin/browser" -type f -name chrome -print -quit)"
+            [[ -x "$managed" ]] || exit 1
+            log="$RUNNER_TEMP/managed-chrome-stderr"
+            profile="$(mktemp -d "$RUNNER_TEMP/chrome-diagnostic.XXXXXXXX")"
+            status=0
+            timeout 15 xvfb-run -a "$managed" --user-data-dir="$profile" --no-first-run \
+              --disable-background-networking about:blank >/dev/null 2>"$log" || status=$?
+            [[ "$status" != 0 && "$status" != 124 ]] || exit 1
+            if ! grep -iF 'No usable sandbox' "$log"; then
+              grep -iE 'fatal|error while loading shared libraries|cannot open display' "$log" | head -5 || true
+              exit 1
+            fi
+            if [[ -f "$setup/config-managed/engine.conf" ]]; then
+              ! grep -Fxq 'browser_enabled=true' "$setup/config-managed/engine.conf" || exit 1
+            fi
+          done

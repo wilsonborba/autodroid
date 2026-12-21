@@ -17,6 +17,13 @@ NON_INTERACTIVE=false
 DRY_RUN=false
 SKIP_UDEV=false
 ADB_MODE="auto"
+BROWSER_MODE=""
+BROWSER_PATH=""
+BROWSER_ENABLED=false
+BROWSER_MANAGED=false
+DEFER_BROWSER_CHECK=false
+BROWSER_ONLY=false
+FULL_INSTALL_REQUESTED=false
 CLOUD_MODE="standalone"
 CLOUD_BASE_URL="${AUTODROID_CLOUD_URL:-$DEFAULT_CLOUD_URL}"
 INSTALL_DIR="${AUTODROID_HOME:-}"
@@ -56,6 +63,9 @@ Usage: $SCRIPT_NAME [options]
 Options:
   --non-interactive, --yes, -y   Run without prompts using defaults.
   --adb-mode MODE                ADB strategy: auto, reuse, or managed (default: auto).
+  --browser-mode MODE            off, reuse or managed. Omit to keep prior settings (new: off).
+  --browser-path FILE            Absolute Chrome/Chromium executable (implies reuse).
+  --defer-browser-check          Stage reuse/managed, disabled until a verified rerun.
   --install-dir DIR              AutoDroid managed install directory.
   --config-dir DIR               Directory for non-secret engine.conf.
   --env-file FILE                Path to secret .env file (default: <install-dir>/.env).
@@ -67,11 +77,17 @@ Options:
   --skip-udev                    Skip Linux udev rule setup.
   --dry-run                      Print actions without downloading or changing files.
   -h, --help                     Show this help message and exit.
+
+On an existing engine, the browser menu or browser flags update only the browser.
+Specify ADB, cloud, host, port or service-user options for a full install.
 EOF
 }
 
 parse_args() {
     while [[ $# -gt 0 ]]; do
+        case "${1%%=*}" in
+            --adb-mode|--cloud-mode|--cloud-url|--host|--port|--service-user) FULL_INSTALL_REQUESTED=true ;;
+        esac
         case "$1" in
             --non-interactive|--yes|-y)
                 NON_INTERACTIVE=true
@@ -85,6 +101,14 @@ parse_args() {
                 SKIP_UDEV=true
                 shift
                 ;;
+            --browser-mode|--browser-path)
+                [[ $# -ge 2 && -n "$2" ]] || { log_err "$1 requires a value."; exit 1; }
+                if [[ "$1" == --browser-mode ]]; then BROWSER_MODE="$2"; else BROWSER_PATH="$2"; fi
+                shift 2
+                ;;
+            --browser-mode=?*) BROWSER_MODE="${1#*=}"; shift ;;
+            --browser-path=?*) BROWSER_PATH="${1#*=}"; shift ;;
+            --defer-browser-check) DEFER_BROWSER_CHECK=true; shift ;;
             --adb-mode)
                 [[ $# -ge 2 ]] || { log_err "--adb-mode requires a value."; exit 1; }
                 ADB_MODE="$2"
@@ -190,6 +214,22 @@ parse_args() {
             ;;
     esac
 
+    if [[ -n "$BROWSER_PATH" ]]; then
+        BROWSER_MODE="${BROWSER_MODE:-reuse}"
+        if [[ "$BROWSER_MODE" != reuse || "$BROWSER_PATH" != /* || "$BROWSER_PATH" == *[[:cntrl:]]* ]]; then
+            log_err "--browser-path requires an absolute executable path and --browser-mode reuse."
+            exit 1
+        fi
+    fi
+    case "$BROWSER_MODE" in
+        ""|off|reuse|managed) ;;
+        *) log_err "Invalid --browser-mode. Expected off, reuse or managed."; exit 1 ;;
+    esac
+    if [[ "$DEFER_BROWSER_CHECK" == true && "$BROWSER_MODE" != reuse && "$BROWSER_MODE" != managed ]]; then
+        log_err "--defer-browser-check requires --browser-mode reuse or managed."
+        exit 1
+    fi
+
     case "$CLOUD_MODE" in
         standalone|enroll) ;;
         *)
@@ -244,6 +284,16 @@ detect_platform() {
     log_info "Detected platform: $OS_DISPLAY ($ARCH_KEY)"
 }
 
+read_setting() {
+    awk -v key="$1" '$0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        sub(/[[:space:]]*$/, "")
+        gsub(/^"|"$/, "")
+        print
+        exit
+    }' "$CONFIG_DIR/engine.conf"
+}
+
 resolve_default_paths() {
     local uid
     uid="$(id -u)"
@@ -269,6 +319,15 @@ resolve_default_paths() {
     fi
 
     CONFIG_FILE="$CONFIG_DIR/engine.conf"
+    if [[ "$FULL_INSTALL_REQUESTED" == false && -f "$CONFIG_FILE" &&
+          ( -n "$BROWSER_MODE" || ( "$NON_INTERACTIVE" == false && -t 0 && "$OS_KEY" != freebsd ) ) ]]; then
+        BROWSER_ONLY=true
+        local configured_dir configured_user
+        configured_dir="$(read_setting install_dir)"
+        configured_user="$(read_setting service_user)"
+        INSTALL_DIR="${configured_dir:-$INSTALL_DIR}"
+        SERVICE_USER="${configured_user:-$SERVICE_USER}"
+    fi
     MANAGED_TOOLS_DIR="$INSTALL_DIR/bin/platform-tools"
     MANAGED_ADB_PATH="$MANAGED_TOOLS_DIR/adb"
 }
@@ -728,6 +787,144 @@ select_cloud_mode() {
     log_info "Cloud mode: $CLOUD_MODE"
 }
 
+# Never source engine.conf. Keep existing browser keys unchanged on upgrades.
+write_browser_config() {
+    local old=/dev/null
+    if [[ -f "$CONFIG_FILE" ]]; then old="$CONFIG_FILE"; fi
+    awk -v mode="$BROWSER_MODE" -v targeted="$BROWSER_ONLY" '
+        /^[[:space:]]*browser_[[:alnum:]_]+[[:space:]]*=/ {
+            if (mode != "" && $0 ~ /^[[:space:]]*browser_enabled[[:space:]]*=/) next
+            if ((mode == "reuse" || mode == "managed") &&
+                $0 ~ /^[[:space:]]*browser_(managed|executable)[[:space:]]*=/) next
+            print
+            next
+        }
+        targeted == "true" { print }
+    ' "$old"
+    if [[ -z "$BROWSER_MODE" ]] && grep -Eq '^[[:space:]]*browser_enabled[[:space:]]*=' "$old"; then
+        return 0
+    fi
+    printf 'browser_enabled=%s\n' "$BROWSER_ENABLED"
+    if [[ "$BROWSER_MODE" == managed || "$BROWSER_MODE" == reuse ]]; then
+        printf 'browser_executable=%s\nbrowser_managed=%s\n' "$BROWSER_PATH" "$BROWSER_MANAGED"
+        if ! grep -Eq '^[[:space:]]*browser_profile_root[[:space:]]*=' "$old"; then
+            printf 'browser_profile_root=%s/var/browser-profiles\n' "$INSTALL_DIR"
+        fi
+        if ! grep -Eq '^[[:space:]]*browser_upload_root[[:space:]]*=' "$old"; then
+            printf 'browser_upload_root=%s/var/browser-uploads\n' "$INSTALL_DIR"
+        fi
+    fi
+}
+
+check_browser_control() {
+    local engine="" candidate result marker="AutoDroid browser control verified."
+    for candidate in "$REPO_DIR/target/release/autodroid-engine" "$REPO_DIR/bin/autodroid-engine" \
+                     "$REPO_DIR/autodroid-engine" "$INSTALL_DIR/bin/autodroid-engine"; do
+        if [[ -f "$candidate" && -x "$candidate" ]]; then engine="$candidate"; break; fi
+    done
+    local installed="$INSTALL_DIR/bin/autodroid-engine"
+    if [[ "$BROWSER_ONLY" == true && -f "$installed" && -x "$installed" ]] && LC_ALL=C grep -aFq "$marker" "$installed"; then
+        engine="$installed"
+    fi
+    # Older engines silently start the normal service on unknown arguments.
+    if [[ -z "$engine" ]] || ! LC_ALL=C grep -aFq "$marker" "$engine"; then
+        log_err "Browser verification requires a compatible autodroid-engine. Install a current release or build with cargo build --release --bin autodroid-engine."
+        exit 1
+    fi
+    log_info "Testing browser control in a temporary profile. A window will open briefly."
+    if ! result="$("$engine" --check-browser "$BROWSER_PATH")" || [[ "$result" != *"$marker"* ]]; then
+        if [[ "$BROWSER_MODE" == managed && "$OS_KEY" == linux && -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
+           [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" == 1 ]]; then
+            log_warn "This host restricts user namespaces. If the dedicated Chrome cannot start its sandbox, choose --browser-mode reuse with your distribution's Chrome or Chromium."
+        fi
+        log_err "Browser control verification failed. Check desktop access and Chrome dependencies, or retry with --defer-browser-check to leave browser automation disabled."
+        exit 1
+    fi
+    if [[ "$BROWSER_ONLY" == true && "$engine" != "$installed" ]]; then
+        replace_binary "$engine" autodroid-engine
+    fi
+    log_info "$marker"
+    BROWSER_ENABLED=true
+}
+
+resolve_browser() {
+    local detected="" answer=""
+    if [[ -z "$BROWSER_MODE" && ( "$NON_INTERACTIVE" == true || ! -t 0 ) ]]; then
+        log_info "Browser setup unchanged (default: off)."
+        return 0
+    fi
+    if [[ "$BROWSER_MODE" == off ]]; then log_info "Browser automation disabled."; return 0; fi
+    if [[ "$OS_KEY" == freebsd ]]; then
+        if [[ -z "$BROWSER_MODE" ]]; then log_info "Skipping optional browser setup on FreeBSD."; return 0; fi
+        log_err "Browser automation supports Linux and macOS. Use --browser-mode off on FreeBSD."
+        exit 1
+    fi
+    # shellcheck source=browser-install.sh
+    source "$SCRIPT_DIR/browser-install.sh"
+    if [[ -z "$BROWSER_MODE" ]]; then
+        detected="$(detect_browser)" || detected=""
+        if [[ "$BROWSER_ONLY" == true ]]; then
+            log_info "Existing engine detected. Only browser settings will change. Use --adb-mode auto for a full install."
+        fi
+        printf '\nOptional browser automation (visible Chrome or Chromium)\n'
+        printf '  Enter  Keep current settings (new installation: off)\n'
+        printf '  1      Turn off browser automation\n'
+        printf '  2      Reuse %s\n' "${detected:-an existing executable by absolute path}"
+        printf '  3      Download a dedicated browser for AutoDroid\n'
+        read -r -p "Choose browser setup [Enter/1/2/3]: " answer || answer=""
+        case "$answer" in
+            "") return 0 ;;
+            1|off) BROWSER_MODE=off; return 0 ;;
+            2|reuse)
+                BROWSER_MODE=reuse
+                BROWSER_PATH="$detected"
+                if [[ -z "$BROWSER_PATH" ]]; then
+                    read -r -p "Absolute Chrome/Chromium executable path: " BROWSER_PATH || BROWSER_PATH=""
+                fi
+                ;;
+            3|managed) BROWSER_MODE=managed ;;
+            *) log_err "Invalid browser selection. Choose Enter, 1, 2 or 3."; exit 1 ;;
+        esac
+    fi
+    if [[ "$DRY_RUN" == false && "$DEFER_BROWSER_CHECK" == false ]]; then
+        if [[ "$(id -u)" == 0 || "$(id -un)" != "$SERVICE_USER" ||
+              ( "$OS_KEY" == linux && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ) ]]; then
+            log_err "Run as the non-root desktop user who runs the engine, in a graphical session (Linux: DISPLAY or WAYLAND_DISPLAY). To stage disabled, pass --defer-browser-check."
+            exit 1
+        fi
+    fi
+    if [[ "$BROWSER_MODE" == managed ]]; then
+        BROWSER_MANAGED=true
+        BROWSER_PATH="$(install_managed_browser)" || { log_err "Managed browser setup failed. Try --browser-mode reuse with an installed Chrome or Chromium."; exit 1; }
+    elif [[ -z "$BROWSER_PATH" ]]; then
+        BROWSER_PATH="$(detect_browser)" || { log_err "No usable Chrome or Chromium found. Supply --browser-path or choose --browser-mode managed."; exit 1; }
+    fi
+    if [[ "$BROWSER_PATH" != /* || "$BROWSER_PATH" == *[[:cntrl:]]* ]]; then
+        log_err "Expected an absolute browser executable path."
+        exit 1
+    fi
+    log_info "Browser mode: $BROWSER_MODE ($BROWSER_PATH)"
+    if [[ "$DRY_RUN" == true ]]; then
+        log_info "[dry-run] browser_executable=$BROWSER_PATH browser_managed=$BROWSER_MANAGED"
+        if [[ "$DEFER_BROWSER_CHECK" == true ]]; then
+            log_info "[dry-run] browser_enabled=false (check deferred)"
+        else
+            log_info "[dry-run] Would run autodroid-engine --check-browser before writing browser_enabled=true"
+        fi
+        return 0
+    fi
+    if ! browser_version "$BROWSER_PATH" >/dev/null; then
+        log_err "Cannot run Chrome or Chromium at '$BROWSER_PATH'. Check the executable, its libraries and host architecture."
+        exit 1
+    fi
+    if [[ "$DEFER_BROWSER_CHECK" == true ]]; then
+        log_warn "Browser check deferred. Automation remains disabled. Rerun this installer with the same browser selection in a graphical session without --defer-browser-check."
+        return 0
+    fi
+    check_browser_control
+    log_info "Browser support requires loopback API access or AUTODROID_LOCAL_TOKEN. Run the engine in this desktop session."
+}
+
 write_config_and_env() {
     local enrollment_token=""
 
@@ -776,6 +973,7 @@ adb_wifi_pairing=$FINAL_ADB_WIFI_PAIRING
 cloud_mode=$CLOUD_MODE
 cloud_base_url=$CLOUD_BASE_URL
 EOF
+    write_browser_config >> "$tmp_conf"
     chmod 0644 "$tmp_conf"
     mv "$tmp_conf" "$CONFIG_FILE"
     log_info "Wrote non-secret config to $CONFIG_FILE"
@@ -825,6 +1023,36 @@ EOF
     fi
 }
 
+# Replace the directory entry atomically so running processes retain the original executable.
+replace_binary() {
+    local src="$1" name="$2" bin_dir="$INSTALL_DIR/bin" staged
+    mkdir -p "$bin_dir"
+    staged="$(mktemp "$bin_dir/.$name.XXXXXX")"
+    if ! cp "$src" "$staged" || ! chmod 0755 "$staged" || ! mv -f "$staged" "$bin_dir/$name"; then
+        unlink "$staged"
+        log_err "Could not install $bin_dir/$name."
+        exit 1
+    fi
+    log_info "Installed binary: $bin_dir/$name"
+}
+
+update_browser_only() {
+    if [[ -z "$BROWSER_MODE" ]]; then
+        log_info "Existing configuration unchanged."
+        return 0
+    fi
+    if [[ "$DRY_RUN" == true ]]; then
+        log_info "[dry-run] Would update only browser settings in $CONFIG_FILE"
+        return 0
+    fi
+    local staged
+    staged="$(mktemp "$CONFIG_DIR/.engine.conf.XXXXXX")"
+    cp -p "$CONFIG_FILE" "$staged"
+    write_browser_config > "$staged"
+    mv -f "$staged" "$CONFIG_FILE"
+    log_info "Updated browser settings in $CONFIG_FILE. Restart the engine when ready to apply them."
+}
+
 install_service_binaries() {
     local bin_dir="$INSTALL_DIR/bin"
     local installed_any=false
@@ -848,10 +1076,7 @@ install_service_binaries() {
             if [[ "$DRY_RUN" == true ]]; then
                 log_info "[dry-run] Would copy $src to $bin_dir/$binary_name"
             else
-                mkdir -p "$bin_dir"
-                cp "$src" "$bin_dir/$binary_name"
-                chmod 0755 "$bin_dir/$binary_name"
-                log_info "Installed binary: $bin_dir/$binary_name"
+                replace_binary "$src" "$binary_name"
             fi
         fi
     done
@@ -953,6 +1178,11 @@ main() {
     parse_args "$@"
     detect_platform
     resolve_default_paths
+    resolve_browser
+    if [[ "$BROWSER_ONLY" == true ]]; then
+        update_browser_only
+        return 0
+    fi
     install_service_binaries
     resolve_adb
     configure_linux_udev

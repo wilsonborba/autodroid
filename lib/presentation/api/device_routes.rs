@@ -1,21 +1,100 @@
-use axum::extract::{Path, State};
+use axum::Extension;
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 
 use crate::core::response::{ApiError, ApiResponse};
 use crate::dal::local::adb::{AdbConnectResult, WifiConnectRequest, WifiPairRequest};
 use crate::dal::local::emulator::{EmulatorStartResult, EmulatorStopResult, HostCapacity};
 use crate::dal::local::ios::IosAdapterStatus;
 use crate::domain::models::device::{
-    AllocationPolicy, ConfirmIdentityRequest, CreateDeviceGroupRequest, Device,
-    DeviceActionRequest, DeviceActionResult, DeviceAssociations, DeviceGroup, DeviceGroupDetail,
-    DiscoverDevicesResult, EmulatorListResult, PairWifiResponse, UpdateAllocationPolicyRequest,
-    UpdateDeviceGroupRequest, UpdateDeviceRequest,
+    AllocationPolicy, BrowserActionRequest, ConfirmIdentityRequest, CreateDeviceGroupRequest,
+    Device, DeviceActionRequest, DeviceAssociations, DeviceGroup, DeviceGroupDetail,
+    DiscoverDevicesResult, EmulatorListResult, PairWifiResponse, RegisterBrowserRequest,
+    UpdateAllocationPolicyRequest, UpdateDeviceGroupRequest, UpdateDeviceRequest,
 };
 use crate::domain::services::devices::DeviceServiceError;
 use crate::presentation::api::AppState;
+
+pub fn browser_routes() -> Router<AppState> {
+    Router::new()
+        .route("/devices/browser-profiles", post(register_browser))
+        .route("/devices/{device_id}/browser-actions", post(browser_action))
+        .route("/devices/{device_id}/stop-browser", post(stop_browser))
+}
+
+async fn register_browser(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterBrowserRequest>,
+) -> Result<ApiResponse<Device>, ApiError> {
+    let target = state
+        .devices
+        .register_browser(&req.display_name, extract_user_uuid(&headers))
+        .await
+        .map_err(map_error)?;
+    Ok(ApiResponse::created(
+        "browser_profile_created",
+        "Browser profile registered.",
+        target,
+    ))
+}
+
+async fn browser_action(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<BrowserActionRequest>,
+) -> Result<ApiResponse<Value>, ApiError> {
+    let direct = state
+        .devices
+        .execute_browser_action(&id, &req, extract_user_uuid(&headers))
+        .await
+        .map_err(map_error)?;
+    let result = direct.result;
+    let gate = &result.screen.metadata["gate"];
+    let (code, message) = match gate.as_str() {
+        Some("waiting_for_sign_in") => (
+            "waiting_for_sign_in",
+            "Complete verification in the browser.",
+        ),
+        Some("waiting_for_decision") => (
+            "waiting_for_decision",
+            "A choice is required in the browser.",
+        ),
+        _ => ("browser_action_executed", "Browser action completed."),
+    };
+    let mut data = json!({"gate":gate,"screen":result.screen,"png_base64":result.png_base64});
+    if let Some(step) = direct.step_id {
+        data["run_id"] = json!(req.run_id);
+        data["step_id"] = json!(step);
+        data["observation_id"] = json!(direct.observation_id);
+    }
+    Ok(ApiResponse::ok(code, message, data))
+}
+
+async fn stop_browser(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<ApiResponse<Value>, ApiError> {
+    state
+        .devices
+        .browser_for(&id)
+        .await
+        .map_err(map_error)?
+        .stop(&id)
+        .await
+        .map_err(|e| map_error(DeviceServiceError::External(e.to_string())))?;
+    Ok(ApiResponse::ok(
+        "browser_stopped",
+        "Browser closed. The profile was retained.",
+        json!({"device_id":id}),
+    ))
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -193,23 +272,47 @@ async fn confirm_identity_handler(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum DirectAction {
+    Android(Box<DeviceActionRequest>),
+    Browser(BrowserActionRequest),
+}
+
 async fn device_action_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(device_id): Path<String>,
-    Json(req): Json<DeviceActionRequest>,
-) -> Result<ApiResponse<DeviceActionResult>, ApiError> {
+    Json(action): Json<DirectAction>,
+) -> Result<Response, ApiError> {
+    let req = match action {
+        DirectAction::Browser(req) => {
+            if !state.system.settings().browser.enabled {
+                return Err(ApiError::not_found(
+                    "resource_not_found",
+                    "Browser support is disabled.",
+                ));
+            }
+            return browser_action(State(state), headers, Path(device_id), Json(req))
+                .await
+                .map(IntoResponse::into_response);
+        }
+        DirectAction::Android(req) => req,
+    };
+    if req.run_id.is_some() && !state.system.settings().browser.enabled {
+        super::authorize_local_engine(&state, &headers, peer.as_ref().map(|ext| &ext.0), true)?;
+    }
     let user_uuid = extract_user_uuid(&headers);
     let result = state
         .devices
         .execute_device_action_with_user(&device_id, &req, user_uuid)
         .await
         .map_err(map_error)?;
-    Ok(ApiResponse::ok(
-        "device_action_executed",
-        "Device action executed.",
-        result,
-    ))
+    Ok(
+        ApiResponse::ok("device_action_executed", "Device action executed.", result)
+            .into_response(),
+    )
 }
 
 async fn device_associations_handler(

@@ -199,6 +199,10 @@ pub struct AccountCheckSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_external: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
     pub id: String,
     pub user_uuid_id: Option<String>,
     pub flow_id: Option<String>,
@@ -248,6 +252,8 @@ pub struct RunDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunStep {
+    #[serde(flatten, default)]
+    pub telemetry: BTreeMap<String, Value>,
     pub id: String,
     pub run_id: String,
     pub flow_step_id: Option<String>,
@@ -672,4 +678,57 @@ pub struct DeleteRunQuery {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListInputSetsQuery {
     pub flow_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CreateExternalRun {
+    pub trigger_source: Option<String>,
+    pub flow_id: Option<String>,
+    pub device_id: Option<String>,
+    pub input_payload: Option<Value>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExternalEvent {
+    pub event_type: String,
+    pub run_step_id: Option<String>,
+    pub message: String,
+    pub severity: Option<String>,
+    pub payload: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct CompleteExternalRun {
+    pub status: Option<RunStatus>,
+    pub result: Option<Value>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+}
+
+pub struct ExternalStepIntent<'a> {
+    pub device_id: &'a str,
+    pub action_type: &'a str,
+    pub step_name: Option<&'a str>,
+    pub platform: &'a str,
+    pub transport_type: &'a str,
+    pub package_name: Option<&'a str>,
+    pub snapshot_mode: &'a str,
+    pub metadata: Option<&'a Value>,
+    pub redact_input: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ExternalStepOutcome {
+    pub package_name: Option<String>,
+    pub from_screen_id: Option<String>,
+    pub to_screen_id: Option<String>,
+    pub observation_id: Option<String>,
+    pub duration_ms: i64,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub outcome_kind: Option<String>,
+    pub status: Option<String>,
+    pub snapshot_mode: Option<String>,
+    pub transport_type: Option<String>,
 }

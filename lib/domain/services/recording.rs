@@ -936,174 +936,49 @@ impl RecordingService {
         transition_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ActionObservation>, RecordingError> {
+        self.list_visible_observations(package_name, transition_id, limit, false, None)
+            .await
+    }
+
+    /// Legacy observations are visible as before. External traces need a trusted
+    /// caller in the owning workspace, including the unnamed local workspace.
+    pub async fn list_visible_observations(
+        &self,
+        package_name: Option<&str>,
+        transition_id: Option<&str>,
+        limit: usize,
+        trusted: bool,
+        owner: Option<&str>,
+    ) -> Result<Vec<ActionObservation>, RecordingError> {
         let cap = limit.clamp(1, 500) as i64;
+        let query = "SELECT o.* FROM action_observations o
+            LEFT JOIN runs r ON r.id=o.run_id
+            WHERE (CAST($1 AS TEXT) IS NULL OR o.package_name=$1)
+              AND (CAST($2 AS TEXT) IS NULL OR o.transition_id=$2)
+              AND (r.id IS NULL OR NOT r.is_external OR ($3 AND
+                (r.user_uuid_id=$4 OR (r.user_uuid_id IS NULL AND CAST($4 AS TEXT) IS NULL))))
+            ORDER BY o.observed_at DESC, o.id ASC LIMIT $5";
         match &self.db {
             DbPool::Sqlite(pool) => {
-                let rows = match (package_name, transition_id) {
-                    (Some(pkg), Some(tid)) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            WHERE package_name = ? AND transition_id = ?
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT ?
-                            "#,
-                        )
-                        .bind(pkg)
-                        .bind(tid)
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                    (Some(pkg), None) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            WHERE package_name = ?
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT ?
-                            "#,
-                        )
-                        .bind(pkg)
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                    (None, Some(tid)) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            WHERE transition_id = ?
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT ?
-                            "#,
-                        )
-                        .bind(tid)
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                    (None, None) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT ?
-                            "#,
-                        )
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                };
+                let rows = sqlx::query(query)
+                    .bind(package_name)
+                    .bind(transition_id)
+                    .bind(trusted)
+                    .bind(owner)
+                    .bind(cap)
+                    .fetch_all(pool)
+                    .await?;
                 rows.iter().map(parse_observation_sqlite).collect()
             }
             DbPool::Postgres(pool) => {
-                let rows = match (package_name, transition_id) {
-                    (Some(pkg), Some(tid)) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            WHERE package_name = $1 AND transition_id = $2
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT $3
-                            "#,
-                        )
-                        .bind(pkg)
-                        .bind(tid)
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                    (Some(pkg), None) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            WHERE package_name = $1
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT $2
-                            "#,
-                        )
-                        .bind(pkg)
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                    (None, Some(tid)) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            WHERE transition_id = $1
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT $2
-                            "#,
-                        )
-                        .bind(tid)
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                    (None, None) => {
-                        sqlx::query(
-                            r#"
-                            SELECT id, user_uuid_id, run_id, device_id, package_name,
-                                   app_version, android_version, from_screen_id, to_screen_id,
-                                   expected_screen_id, transition_id, from_fingerprint, to_fingerprint,
-                                   action_type, selector_json, action_payload_json, outcome_kind,
-                                   duration_ms, recovery_ms, repeatable, is_dangerous, context_json,
-                                   observed_at, created_at
-                            FROM action_observations
-                            ORDER BY observed_at DESC, id ASC
-                            LIMIT $1
-                            "#,
-                        )
-                        .bind(cap)
-                        .fetch_all(pool)
-                        .await?
-                    }
-                };
+                let rows = sqlx::query(query)
+                    .bind(package_name)
+                    .bind(transition_id)
+                    .bind(trusted)
+                    .bind(owner)
+                    .bind(cap)
+                    .fetch_all(pool)
+                    .await?;
                 rows.iter().map(parse_observation_pg).collect()
             }
         }

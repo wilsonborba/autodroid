@@ -517,3 +517,63 @@ fn env_filter_honors_rust_log_and_falls_back_by_environment() {
         autodroid::core::logs::build_env_filter_from(Some("not=valid=filter!!!"), false);
     assert_eq!(invalid_fallback.to_string(), "info");
 }
+
+#[tokio::test]
+async fn browser_mode_guards_operational_apis_and_keeps_health_public() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("engine.conf");
+    std::fs::write(
+        &config,
+        "browser_enabled=true\nbrowser_upload_root=fixture-uploads\n",
+    )
+    .unwrap();
+    let env = HashMap::from([
+        (
+            "AUTODROID_SQLITE_PATH".into(),
+            temp.path().join("test.db").display().to_string(),
+        ),
+        ("AUTODROID_LOCAL_TOKEN".into(), "test-browser-token".into()),
+    ]);
+    let settings =
+        Settings::from_env_with_config(ServiceKind::Engine, &env, Some(&config)).unwrap();
+    assert!(settings.browser.enabled);
+    assert_eq!(
+        settings.browser.upload_root,
+        std::path::Path::new("fixture-uploads")
+    );
+    let db = DbPool::connect(&settings).await.unwrap();
+    let app = build_router(AppState::new(
+        SystemService::new(settings, db, RemoteClients::default()),
+        LogHub::new(),
+    ));
+    let remote = "192.0.2.10:3000";
+    let local = "127.0.0.1:3000";
+    for (path, peer, token, web_origin, expected) in [
+        ("/health", remote, false, false, StatusCode::OK),
+        ("/flows", remote, false, false, StatusCode::UNAUTHORIZED),
+        ("/flows", remote, true, false, StatusCode::OK),
+        ("/flows", local, false, false, StatusCode::OK),
+        ("/flows", local, false, true, StatusCode::UNAUTHORIZED),
+    ] {
+        let mut request =
+            Request::get(path).extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        if token {
+            request = request.header("authorization", "Bearer test-browser-token");
+        }
+        if web_origin {
+            request = request.header("origin", "https://example.org");
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "{path} from {peer} with web origin {web_origin}"
+        );
+    }
+}
