@@ -125,6 +125,12 @@ impl DeviceService {
         self.browser.is_some()
     }
 
+    pub async fn shutdown_browsers(&self) {
+        if let Some(browser) = &self.browser {
+            browser.shutdown().await;
+        }
+    }
+
     pub fn with_browser(mut self, browser: BrowserAdapter) -> Self {
         self.browser = Some(browser);
         self
@@ -212,6 +218,41 @@ impl DeviceService {
             .ok_or_else(|| DeviceServiceError::Conflict("Browser support is disabled.".into()))
     }
 
+    // A human can clear the visible prompt before explicitly returning control.
+    // Keep this check separate from DOM detection and the queue's own resume path.
+    pub(crate) async fn check_browser_takeover(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Result<(), DeviceServiceError> {
+        if matches!(action, "dump_dom" | "screen_capture") {
+            return Ok(());
+        }
+        const RESERVED: &str = "SELECT EXISTS (SELECT 1 FROM runs WHERE reserved_device_id = $1
+            AND status IN ('waiting_for_sign_in','waiting_for_decision','paused_unknown_outcome'))";
+        let reserved: bool = match &self.db {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_scalar(RESERVED)
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_scalar(RESERVED)
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?
+            }
+        };
+        if reserved {
+            return Err(DeviceServiceError::Conflict(
+                "Browser reserved for manual intervention. Resume the run before issuing actions."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn browser_action(
         &self,
         id: &str,
@@ -219,42 +260,22 @@ impl DeviceService {
         selector: &Value,
         params: &Value,
     ) -> Result<BrowserResult, DeviceServiceError> {
-        self.browser_for(id)
-            .await?
-            .execute(id, action, selector, params)
-            .await
-            .map_err(|e| match e {
-                BrowserError::Gate(screen) => DeviceServiceError::Conflict(
-                    screen.metadata["gate"]
-                        .as_str()
-                        .unwrap_or("manual intervention required")
-                        .to_owned(),
-                ),
-                BrowserError::Invalid(message) => {
-                    DeviceServiceError::BadRequest(message.to_owned())
-                }
-                other => DeviceServiceError::External(other.to_string()),
-            })
+        let result = self.browser_dispatch(id, action, selector, params).await?;
+        if let Some(gate) = result.screen.metadata["gate"].as_str() {
+            return Err(DeviceServiceError::Conflict(gate.to_owned()));
+        }
+        Ok(result)
     }
 
-    pub async fn execute_browser_action(
+    pub(crate) async fn browser_dispatch(
         &self,
         id: &str,
-        request: &crate::domain::models::device::BrowserActionRequest,
-        user: Option<&str>,
+        action: &str,
+        selector: &Value,
+        params: &Value,
     ) -> Result<BrowserResult, DeviceServiceError> {
-        let started = Instant::now();
         let browser = self.browser_for(id).await?;
-        let from_screen = Some(
-            browser
-                .snapshot(id)
-                .await
-                .map_err(|e| DeviceServiceError::External(e.to_string()))?,
-        );
-        let mut result = match browser
-            .execute(id, &request.action_type, &request.selector, &request.params)
-            .await
-        {
+        let mut result = match browser.execute(id, action, selector, params).await {
             Ok(result) => result,
             Err(BrowserError::Gate(mut screen)) => {
                 screen.metadata["browser_action_sent"] = Value::Bool(false);
@@ -269,6 +290,31 @@ impl DeviceService {
             Err(err) => return Err(DeviceServiceError::External(err.to_string())),
         };
         result.screen.metadata["browser_action_sent"] = Value::Bool(true);
+        Ok(result)
+    }
+
+    pub async fn execute_browser_action(
+        &self,
+        id: &str,
+        request: &crate::domain::models::device::BrowserActionRequest,
+        user: Option<&str>,
+    ) -> Result<BrowserResult, DeviceServiceError> {
+        let started = Instant::now();
+        self.check_browser_takeover(id, &request.action_type)
+            .await?;
+        let browser = self.browser_for(id).await?;
+        let from_screen = Some(
+            browser
+                .snapshot(id)
+                .await
+                .map_err(|e| DeviceServiceError::External(e.to_string()))?,
+        );
+        let result = self
+            .browser_dispatch(id, &request.action_type, &request.selector, &request.params)
+            .await?;
+        if result.screen.metadata["browser_action_sent"] == false {
+            return Ok(result);
+        }
         let observation = ScreenObservation {
             id: None,
             user_uuid_id: user.map(str::to_owned),
