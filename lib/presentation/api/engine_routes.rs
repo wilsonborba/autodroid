@@ -16,11 +16,32 @@ pub fn router(state: AppState) -> Router {
             local_engine_guard,
         ));
 
+    let telemetry = super::telemetry_routes::routes()
+        .merge(queue_routes::external_routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            super::external_engine_guard,
+        ));
+
+    let operations = device_routes::routes()
+        .merge(queue_routes::routes())
+        .merge(flow_routes::routes());
+    // Browser profiles can be reached indirectly through saved flows and queued runs.
+    let operations = if state.system.settings().browser.enabled {
+        operations
+            .merge(device_routes::browser_routes())
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                local_engine_guard,
+            ))
+    } else {
+        operations
+    };
+
     base_public_routes()
         .merge(guarded_local_routes)
-        .merge(device_routes::routes())
-        .merge(queue_routes::routes())
-        .merge(flow_routes::routes())
+        .merge(telemetry)
+        .merge(operations)
         .fallback(fallback_not_found)
         .with_state(state)
 }

@@ -75,7 +75,7 @@ main() {
         if [[ "$SKIP_BUILD" == false ]]; then
             log_info "[dry-run] Would run: nice -n 10 cargo build --release --bins --jobs 3"
         fi
-        log_info "[dry-run] Would stage autodroid-engine, autodroid-cloud, scripts/install.sh, scripts/uninstall.sh, migrations/, .env.example, README.md"
+        log_info "[dry-run] Would stage autodroid-engine, autodroid-cloud, scripts/install.sh, scripts/browser-install.sh, scripts/uninstall.sh, migrations/, openapi.json, .env.example, README.md"
         log_info "[dry-run] Would create $archive_path"
         log_info "[dry-run] Would write and verify $sums_path"
         exit 0
@@ -100,10 +100,12 @@ main() {
     cp "$cloud_bin" "$pkg_root/autodroid-cloud"
     chmod 0755 "$pkg_root/autodroid-engine" "$pkg_root/autodroid-cloud"
 
+    cp "$REPO_DIR/scripts/browser-install.sh" "$pkg_root/scripts/browser-install.sh"
     cp "$REPO_DIR/scripts/install.sh" "$pkg_root/scripts/install.sh"
     cp "$REPO_DIR/scripts/uninstall.sh" "$pkg_root/scripts/uninstall.sh"
     chmod 0755 "$pkg_root/scripts/install.sh" "$pkg_root/scripts/uninstall.sh"
 
+    cp "$REPO_DIR/openapi.json" "$pkg_root/openapi.json"
     cp -R "$REPO_DIR/migrations/." "$pkg_root/migrations/"
     [[ -f "$REPO_DIR/.env.example" ]] && cp "$REPO_DIR/.env.example" "$pkg_root/.env.example"
     [[ -f "$REPO_DIR/README.md" ]] && cp "$REPO_DIR/README.md" "$pkg_root/README.md"

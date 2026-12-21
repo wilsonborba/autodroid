@@ -1,0 +1,17 @@
+<title>External form</title>
+<label>Full name <input id="name"></label>
+<button id="done" type="button">Review</button>
+<output id="result"></output>
+<form>
+  <fieldset>
+    <legend>Work permit?</legend>
+    <label><input type="radio" name="permit" required>Yes</label>
+    <label><input type="radio" name="permit">No</label>
+  </fieldset>
+  <button id="submit-screening">Submit</button>
+</form>
+<script>
+  document.querySelector('#done').onclick = () => {
+    document.querySelector('#result').textContent = JSON.stringify(document.querySelector('#name').value);
+  };
+</script>

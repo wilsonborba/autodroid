@@ -178,6 +178,7 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     }
 
     if service == ServiceKind::Engine {
+        devices_for_shutdown.shutdown_browsers().await;
         devices_for_shutdown.shutdown_managed_emulators().await;
     }
 

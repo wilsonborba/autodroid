@@ -3,6 +3,7 @@ pub mod devices;
 pub mod flows;
 pub mod planner;
 pub mod queue;
+pub mod telemetry;
 pub mod recording;
 pub mod schema_guardrail;
 

@@ -5,6 +5,7 @@ pub mod engine_routes;
 pub mod flow_routes;
 pub mod queue_routes;
 pub mod schemas;
+pub mod telemetry_routes;
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -57,6 +58,13 @@ impl AppState {
             ),
             None => DeviceService::new(system.db().clone()),
         };
+        let devices = if system.settings().browser.enabled {
+            devices.with_browser(crate::domain::services::devices::browser_adapter(
+                system.settings().browser.clone(),
+            ))
+        } else {
+            devices
+        };
         let (queue_events, _) = broadcast::channel(DEFAULT_QUEUE_EVENTS_CAPACITY);
         Self {
             system,
@@ -96,25 +104,49 @@ pub async fn local_engine_guard(
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if state.system.settings().service != ServiceKind::Engine {
-        return Ok(next.run(req).await);
-    }
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>();
+    authorize_local_engine(&state, req.headers(), peer, false)?;
+    Ok(next.run(req).await)
+}
 
-    let connect_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0.ip());
+// External telemetry never trusts an owner header without an authenticated
+// transport, including in Android-only mode and when peer data is missing.
+pub(crate) async fn external_engine_guard(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>();
+    authorize_local_engine(&state, req.headers(), peer, true)?;
+    Ok(next.run(req).await)
+}
+
+pub(crate) fn authorize_local_engine(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    peer: Option<&ConnectInfo<SocketAddr>>,
+    external: bool,
+) -> Result<(), ApiError> {
+    if state.system.settings().service != ServiceKind::Engine {
+        return Ok(());
+    }
+    let connect_ip = peer.map(|info| info.0.ip());
     let local_token = state.system.settings().local_token();
 
+    // A page in the managed browser runs on this host too. Loopback alone
+    // authorizes native callers, never a request originating in web content.
+    let strict = external || state.system.settings().browser.enabled;
+    let from_browser =
+        strict && (headers.contains_key("origin") || headers.contains_key("sec-fetch-mode"));
     if let Some(ip) = connect_ip
         && ip.is_loopback()
+        && !from_browser
     {
-        return Ok(next.run(req).await);
+        return Ok(());
     }
 
     if let Some(expected_token) = local_token {
-        let presented = req
-            .headers()
+        let presented = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| {
@@ -127,7 +159,7 @@ pub async fn local_engine_guard(
             })
             .unwrap_or("");
         if constant_time_str_eq(presented, expected_token) {
-            return Ok(next.run(req).await);
+            return Ok(());
         }
         return Err(ApiError::unauthorized(
             "local_auth_required",
@@ -135,14 +167,14 @@ pub async fn local_engine_guard(
         ));
     }
 
-    if connect_ip.is_some() {
+    if connect_ip.is_some() || strict {
         return Err(ApiError::forbidden(
             "local_access_forbidden",
             "This endpoint is restricted to loopback access on the local engine host.",
         ));
     }
 
-    Ok(next.run(req).await)
+    Ok(())
 }
 
 fn constant_time_str_eq(a: &str, b: &str) -> bool {
