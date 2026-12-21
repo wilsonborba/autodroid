@@ -123,6 +123,9 @@ again with managed mode to select the current stable version.
 For a host without desktop access during installation, add `--defer-browser-check` to an
 explicit reuse or managed selection. This stages the browser with automation disabled.
 Run the same selection again from the engine user's graphical session to verify and enable it.
+On Linux, SSH works when that account can access the server's logged-in desktop. For X11,
+`xdpyinfo` from the SSH shell checks the current display without opening a window. For work
+that continues after SSH disconnects, run the engine independently in that desktop session.
 
 Remove AutoDroid cleanly:
 
