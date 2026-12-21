@@ -71,6 +71,11 @@ on loopback can connect directly. Remote clients must supply the configured
 | `dump_dom` | Returns the structured screen snapshot |
 | `screen_capture` | Returns a screen snapshot and a base64-encoded PNG |
 
+Snapshots describe the top-level document. Controls inside embedded frames and closed shadow
+trees may require manual interaction. Visible login and verification signals, dialogs and unanswered
+required form controls can trigger a handoff. Do not rely on a snapshot to confirm a successful
+submission. Configure the expected confirmation screen when the result matters.
+
 The engine discovers common browser installation paths. Use `browser_executable` in
 `engine.conf` to select a different executable. Dedicated profile directories default to
 `var/browser-profiles`. Stage files intended for upload under `var/browser-uploads`.
