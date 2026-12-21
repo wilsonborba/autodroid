@@ -326,12 +326,20 @@ struct TestApp {
 }
 
 async fn setup_test_app() -> TestApp {
+    setup_devices(false).await
+}
+
+async fn setup_devices(browser_enabled: bool) -> TestApp {
     let temp = TempDir::new().expect("temp dir");
     let db_path = temp.path().join("devices_test.db");
     let mut env = HashMap::new();
     env.insert(
         "AUTODROID_SQLITE_PATH".to_owned(),
         db_path.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "AUTODROID_BROWSER_ENABLED".to_owned(),
+        browser_enabled.to_string(),
     );
     let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
     let db = DbPool::connect(&settings).await.expect("connect sqlite");
@@ -359,6 +367,15 @@ async fn setup_test_app() -> TestApp {
         Arc::new(emu.clone()),
         ios,
     );
+    let service = if browser_enabled {
+        service.with_browser(autodroid::dal::local::browser::BrowserAdapter::new(
+            temp.path().join("browser"),
+            temp.path().join("uploads"),
+            None,
+        ))
+    } else {
+        service
+    };
     let system = SystemService::new(settings, db.clone(), RemoteClients::default());
     let state = AppState::new(system, LogHub::new()).with_devices(service.clone());
     let router = build_router(state);
@@ -385,7 +402,13 @@ async fn send_json(
     };
     let mut builder = Request::builder().method(method).uri(uri);
     builder = builder.header("content-type", "application/json");
-    let req = builder.body(body).expect("request");
+    let req = builder
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))))
+        .body(body)
+        .expect("request");
     let resp = app.clone().oneshot(req).await.expect("response");
     let status = resp.status();
     let mut stream = resp.into_body().into_data_stream();
@@ -1955,4 +1978,134 @@ async fn clear_text_keycombination_and_push_file_action_classification() {
             ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
         ]
     );
+}
+
+#[tokio::test]
+async fn registered_browser_profile_is_one_unselected_cdp_target_after_discovery() {
+    let app = setup_devices(true).await;
+    let (status, body) = send_json(
+        &app.router,
+        Method::POST,
+        "/devices/browser-profiles",
+        Some(json!({"display_name":"Fixture Chromium"})),
+    )
+    .await;
+    assert!(status.is_success(), "registration failed: {body}");
+    let profile = &body["data"];
+    let id = profile["id"].as_str().expect("profile id");
+    assert_eq!(profile["platform"], "browser");
+    assert_eq!(profile["manual_selected"], false);
+    assert_eq!(profile["automatic_allocation"], false);
+    assert_eq!(profile["transports"][0]["transport_type"], "cdp");
+
+    let (status, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/devices/{id}"),
+        Some(json!({"manual_selected":true})),
+    )
+    .await;
+    assert!(status.is_success());
+    let (status, _) = send_json(&app.router, Method::POST, "/devices/discover", None).await;
+    assert!(status.is_success());
+    let (_, list) = send_json(&app.router, Method::GET, "/devices", None).await;
+    let matches: Vec<_> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["id"] == id)
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["manual_selected"], true);
+    assert_eq!(matches[0]["state"], "authorized");
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_queue_stops_for_human_sign_in_on_the_requested_profile() {
+    assert_browser_queue_gate(
+        "<title>Sign in</title><input type='password'>",
+        "waiting_for_sign_in",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_queue_stops_for_an_unfamiliar_dialog() {
+    assert_browser_queue_gate(
+        "<title>Form</title><dialog open>Choose your contact preference</dialog>",
+        "waiting_for_decision",
+    )
+    .await;
+}
+
+async fn assert_browser_queue_gate(html: &'static str, status_after_navigation: &str) {
+    use autodroid::domain::services::queue::QueueService;
+    use autodroid::domain::tasks::{DispatcherConfig, DispatcherTask};
+    use axum::{response::Html, routing::get};
+
+    let app = setup_devices(true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let site = axum::Router::new().route("/", get(move || async move { Html(html) }));
+    tokio::spawn(async move { axum::serve(listener, site).await.unwrap() });
+
+    let (_, profile) = send_json(
+        &app.router,
+        Method::POST,
+        "/devices/browser-profiles",
+        Some(json!({"display_name":"Queue fixture"})),
+    )
+    .await;
+    let id = profile["data"]["id"].as_str().expect("registered profile");
+    let (status, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/devices/{id}"),
+        Some(json!({"manual_selected":true})),
+    )
+    .await;
+    assert!(status.is_success());
+    let (status, flow) = send_json(
+        &app.router,
+        Method::POST,
+        "/flows",
+        Some(json!({"name":"Open test form","package_name":origin,
+            "steps":[{"name":"Navigate","action_type":"navigate","params":{"url":origin}}]})),
+    )
+    .await;
+    assert!(status.is_success(), "{flow}");
+    let (status, run) = send_json(
+        &app.router,
+        Method::POST,
+        "/runs",
+        Some(json!({"flow_id":flow["data"]["id"],"device_id":id})),
+    )
+    .await;
+    assert!(status.is_success(), "{run}");
+    let run_id = run["data"]["id"].as_str().expect("run id");
+    let dispatcher = DispatcherTask::new(
+        app.service.clone(),
+        QueueService::new(app.db.clone()).with_devices(app.service.clone()),
+        DispatcherConfig {
+            auto_discover: false,
+            ..Default::default()
+        },
+    );
+    dispatcher.run_once().await;
+    dispatcher.wait_active_workers().await;
+    let (_, detail) = send_json(&app.router, Method::GET, &format!("/runs/{run_id}"), None).await;
+    assert_eq!(
+        detail["data"]["status"], status_after_navigation,
+        "{detail}"
+    );
+    let (status, _) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/stop-browser"),
+        None,
+    )
+    .await;
+    assert!(status.is_success());
 }
