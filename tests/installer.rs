@@ -729,3 +729,36 @@ fn browser_install_managed_on_unsupported_host_reports_failure() {
     assert!(combined_output(&out).to_lowercase().contains("freebsd"));
     assert!(!fixture.temp.path().join("home/checks").exists());
 }
+
+#[test]
+fn browser_install_defers_check_until_explicit_verified_setup() {
+    let fixture = BrowserInstall::new();
+    let root = fixture.temp.path();
+    let browser = root.join("tools/chromium");
+    let path = browser.to_str().unwrap();
+    check_install(&fixture.install(&["--browser-path", path, "--defer-browser-check"]));
+    assert!(fixture.config().contains("browser_enabled=false"));
+    assert!(!root.join("home/checks").exists());
+    let deferred = fixture.config();
+    let engine = root.join("target/release/autodroid-engine");
+    // Old binaries may return successfully for an unrecognized switch.
+    write_executable(&engine, "#!/bin/sh\nexit 0\n");
+    let old_engine = fixture.install(&["--browser-path", path]);
+    assert!(
+        !old_engine.status.success(),
+        "{}",
+        combined_output(&old_engine)
+    );
+    assert_eq!(fixture.config(), deferred);
+    write_executable(
+        &engine,
+        "#!/bin/sh\necho 'AutoDroid browser control verified.' >&2\nexit 1\n",
+    );
+    let failed_probe = fixture.install(&["--browser-path", path]);
+    assert!(
+        !failed_probe.status.success(),
+        "{}",
+        combined_output(&failed_probe)
+    );
+    assert_eq!(fixture.config(), deferred);
+}
