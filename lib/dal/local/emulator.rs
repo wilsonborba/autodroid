@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -79,6 +79,8 @@ pub trait EmulatorManager: Send + Sync {
         &'a self,
         avd_name: &'a str,
     ) -> BoxFuture<'a, Result<EmulatorStopResult, EmulatorError>>;
+
+    fn stop_all_running_avds(&self) -> BoxFuture<'_, Vec<EmulatorStopResult>>;
 }
 
 #[derive(Debug, Clone)]
@@ -231,13 +233,50 @@ fn resolve_adb_binary() -> PathBuf {
     PathBuf::from("adb")
 }
 
-fn resolve_avd_home() -> Option<PathBuf> {
-    if let Some(raw) = non_empty_env("ANDROID_AVD_HOME") {
+pub fn resolve_avd_home_with<F, E>(get_env: F, exists: E) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+    E: Fn(&Path) -> bool,
+{
+    let non_empty = |key: &str| {
+        get_env(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+
+    if let Some(raw) = non_empty("ANDROID_AVD_HOME") {
         return Some(PathBuf::from(raw));
     }
-    non_empty_env("HOME")
-        .map(|h| PathBuf::from(h).join(".android").join("avd"))
-        .filter(|p| p.exists())
+
+    if let Some(autodroid_home) = non_empty("AUTODROID_HOME") {
+        let candidate = PathBuf::from(autodroid_home).join("avd");
+        if exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(home) = non_empty("HOME") {
+        let home_path = PathBuf::from(home);
+        let autodroid_avd = home_path
+            .join(".local")
+            .join("share")
+            .join("autodroid")
+            .join("avd");
+        if exists(&autodroid_avd) {
+            return Some(autodroid_avd);
+        }
+
+        let android_avd = home_path.join(".android").join("avd");
+        if exists(&android_avd) {
+            return Some(android_avd);
+        }
+    }
+
+    None
+}
+
+fn resolve_avd_home() -> Option<PathBuf> {
+    resolve_avd_home_with(|key| std::env::var(key).ok(), |path| path.exists())
 }
 
 fn is_headless_session() -> bool {
@@ -446,6 +485,45 @@ impl EmulatorManager for LocalEmulatorManager {
                     format!("Stop signal failed for emulator '{avd_name}' ({status}).")
                 },
             })
+        })
+    }
+
+    fn stop_all_running_avds(&self) -> BoxFuture<'_, Vec<EmulatorStopResult>> {
+        Box::pin(async move {
+            let mut targets = BTreeSet::new();
+            for avd_name in self.detect_running_emulators().await.into_keys() {
+                targets.insert(avd_name);
+            }
+            if let Ok(map) = self.spawned_pids.lock() {
+                for avd_name in map.keys() {
+                    targets.insert(avd_name.clone());
+                }
+            }
+
+            let mut results = Vec::with_capacity(targets.len());
+            for avd_name in &targets {
+                match self.stop_avd(avd_name).await {
+                    Ok(res) => results.push(res),
+                    Err(err) => results.push(EmulatorStopResult {
+                        avd_name: avd_name.clone(),
+                        serial: None,
+                        stopped: false,
+                        message: err.to_string(),
+                    }),
+                }
+            }
+
+            if !targets.is_empty() {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                while tokio::time::Instant::now() < deadline {
+                    if self.detect_running_emulators().await.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+
+            results
         })
     }
 }

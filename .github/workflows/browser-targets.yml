@@ -1,0 +1,34 @@
+name: Browser targets
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/browser-targets.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'lib/**'
+      - 'migrations/**'
+      - 'tests/**'
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test with a visible Chromium window on Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --test devices registered_browser_profile
+          xvfb-run -a cargo test --locked --test browser_targets -- --ignored --nocapture
+          xvfb-run -a cargo test --locked --test devices browser_ -- --ignored --nocapture
+      - name: Test with a visible Chromium window on macOS
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --locked --test devices registered_browser_profile
+          cargo test --locked --test browser_targets -- --ignored --nocapture
+          cargo test --locked --test devices browser_ -- --ignored --nocapture

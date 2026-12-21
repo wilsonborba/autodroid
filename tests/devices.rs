@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
@@ -20,7 +21,8 @@ use autodroid::dal::local::adb::{
 };
 use autodroid::dal::local::emulator::{
     AvdInfo, EmulatorError, EmulatorManager, EmulatorStartResult, EmulatorStopResult, HostCapacity,
-    parse_avd_list, parse_proc_loadavg, parse_proc_meminfo, validate_avd_name,
+    parse_avd_list, parse_proc_loadavg, parse_proc_meminfo, resolve_avd_home_with,
+    validate_avd_name,
 };
 use autodroid::dal::local::ios::ExperimentalIosStub;
 use autodroid::dal::{DbPool, RemoteClients};
@@ -275,6 +277,12 @@ impl EmulatorManager for MockEmulatorManager {
             let mut guard = self.state.lock().expect("lock");
             guard.stopped.push(name.clone());
             guard.capacity.running_emulators = guard.capacity.running_emulators.saturating_sub(1);
+            for avd in &mut guard.avds {
+                if avd.name == name {
+                    avd.is_running = false;
+                    avd.running_serial = None;
+                }
+            }
         }
         Box::pin(async move {
             Ok(EmulatorStopResult {
@@ -283,6 +291,27 @@ impl EmulatorManager for MockEmulatorManager {
                 stopped: true,
                 message: format!("Stopped {name}"),
             })
+        })
+    }
+
+    fn stop_all_running_avds(&self) -> BoxFuture<'_, Vec<EmulatorStopResult>> {
+        let running: Vec<String> = self
+            .state
+            .lock()
+            .expect("lock")
+            .avds
+            .iter()
+            .filter(|a| a.is_running)
+            .map(|a| a.name.clone())
+            .collect();
+        Box::pin(async move {
+            let mut results = Vec::new();
+            for name in running {
+                if let Ok(res) = self.stop_avd(&name).await {
+                    results.push(res);
+                }
+            }
+            results
         })
     }
 }
@@ -297,12 +326,20 @@ struct TestApp {
 }
 
 async fn setup_test_app() -> TestApp {
+    setup_devices(false).await
+}
+
+async fn setup_devices(browser_enabled: bool) -> TestApp {
     let temp = TempDir::new().expect("temp dir");
     let db_path = temp.path().join("devices_test.db");
     let mut env = HashMap::new();
     env.insert(
         "AUTODROID_SQLITE_PATH".to_owned(),
         db_path.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "AUTODROID_BROWSER_ENABLED".to_owned(),
+        browser_enabled.to_string(),
     );
     let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
     let db = DbPool::connect(&settings).await.expect("connect sqlite");
@@ -330,6 +367,15 @@ async fn setup_test_app() -> TestApp {
         Arc::new(emu.clone()),
         ios,
     );
+    let service = if browser_enabled {
+        service.with_browser(autodroid::dal::local::browser::BrowserAdapter::new(
+            temp.path().join("browser"),
+            temp.path().join("uploads"),
+            None,
+        ))
+    } else {
+        service
+    };
     let system = SystemService::new(settings, db.clone(), RemoteClients::default());
     let state = AppState::new(system, LogHub::new()).with_devices(service.clone());
     let router = build_router(state);
@@ -356,7 +402,13 @@ async fn send_json(
     };
     let mut builder = Request::builder().method(method).uri(uri);
     builder = builder.header("content-type", "application/json");
-    let req = builder.body(body).expect("request");
+    let req = builder
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            12345,
+        ))))
+        .body(body)
+        .expect("request");
     let resp = app.clone().oneshot(req).await.expect("response");
     let status = resp.status();
     let mut stream = resp.into_body().into_data_stream();
@@ -456,8 +508,12 @@ emulator-5554\toffline product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 tra
         AdbAction::TypeText {
             text: "hi there".to_owned(),
         },
+        AdbAction::ClearText,
         AdbAction::Keyevent {
             keycode: "KEYCODE_ENTER".to_owned(),
+        },
+        AdbAction::Keycombination {
+            keycodes: vec!["113".to_owned(), "29".to_owned()],
         },
         AdbAction::Back,
         AdbAction::Home,
@@ -1438,4 +1494,829 @@ async fn patch_device_group_description_omit_update_and_clear_to_null() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(fetched["data"]["group"]["description"].is_null());
+}
+
+#[test]
+fn resolve_avd_home_with_follows_precedence_order() {
+    let all_env = |key: &str| -> Option<String> {
+        match key {
+            "ANDROID_AVD_HOME" => Some(" /custom/avd ".to_owned()),
+            "AUTODROID_HOME" => Some("/opt/autodroid".to_owned()),
+            "HOME" => Some("/home/tester".to_owned()),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        resolve_avd_home_with(all_env, |_| true),
+        Some(std::path::PathBuf::from("/custom/avd"))
+    );
+
+    let without_android_avd_home = |key: &str| -> Option<String> {
+        match key {
+            "ANDROID_AVD_HOME" => Some("   ".to_owned()),
+            "AUTODROID_HOME" => Some("/opt/autodroid".to_owned()),
+            "HOME" => Some("/home/tester".to_owned()),
+            _ => None,
+        }
+    };
+    assert_eq!(
+        resolve_avd_home_with(without_android_avd_home, |p: &Path| {
+            p == Path::new("/opt/autodroid/avd")
+                || p == Path::new("/home/tester/.local/share/autodroid/avd")
+                || p == Path::new("/home/tester/.android/avd")
+        }),
+        Some(std::path::PathBuf::from("/opt/autodroid/avd"))
+    );
+
+    assert_eq!(
+        resolve_avd_home_with(without_android_avd_home, |p: &Path| {
+            p == Path::new("/home/tester/.local/share/autodroid/avd")
+                || p == Path::new("/home/tester/.android/avd")
+        }),
+        Some(std::path::PathBuf::from(
+            "/home/tester/.local/share/autodroid/avd"
+        ))
+    );
+
+    assert_eq!(
+        resolve_avd_home_with(without_android_avd_home, |p: &Path| {
+            p == Path::new("/home/tester/.android/avd")
+        }),
+        Some(std::path::PathBuf::from("/home/tester/.android/avd"))
+    );
+
+    assert_eq!(resolve_avd_home_with(without_android_avd_home, |_| false), None);
+}
+
+#[tokio::test]
+async fn release_idle_emulators_uses_true_activity_ignoring_recent_last_seen_at() {
+    let app = setup_test_app().await;
+    let now = Utc::now();
+
+    app.adb.set_devices(vec![DiscoveredAdbDevice {
+        endpoint: "emulator-5554".to_owned(),
+        transport_type: AdbTransportKind::Emulator,
+        auth_state: AdbAuthState::Authorized,
+        model: Some("sdk_gphone64_x86_64".to_owned()),
+        product: None,
+        device_name: None,
+        transport_id: Some("1".to_owned()),
+    }]);
+    app.adb.set_probe(
+        "emulator-5554",
+        DeviceIdentityProbe {
+            hardware_serial: Some("EMULATOR5554".to_owned()),
+            android_id: Some("1122334455667788".to_owned()),
+            manufacturer: Some("Google".to_owned()),
+            model: Some("sdk_gphone64_x86_64".to_owned()),
+            android_version: Some("15".to_owned()),
+            sdk_int: Some(35),
+            is_emulator: true,
+            avd_name: Some("Pixel_8_API_35".to_owned()),
+        },
+    );
+
+    let disc = app.service.discover_devices(None).await.expect("discover");
+    let emu_id = disc.devices[0].id.clone();
+
+    send_json(
+        &app.router,
+        Method::PUT,
+        "/allocation-policy",
+        Some(json!({ "idle_emulator_release_seconds": 60 })),
+    )
+    .await;
+
+    let DbPool::Sqlite(pool) = &app.db else {
+        panic!("expected sqlite");
+    };
+    let fresh_seen = (now - Duration::seconds(1)).to_rfc3339();
+    let stale_activity = (now - Duration::seconds(120)).to_rfc3339();
+
+    sqlx::query("UPDATE devices SET last_seen_at = ?, created_at = ? WHERE id = ?")
+        .bind(&fresh_seen)
+        .bind(&stale_activity)
+        .bind(&emu_id)
+        .execute(pool)
+        .await
+        .expect("update device timestamps");
+    sqlx::query("UPDATE device_transports SET last_connected_at = ? WHERE device_id = ?")
+        .bind(&stale_activity)
+        .bind(&emu_id)
+        .execute(pool)
+        .await
+        .expect("update transport timestamp");
+
+    let stopped = app
+        .service
+        .release_idle_emulators(now)
+        .await
+        .expect("release idle");
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].avd_name, "Pixel_8_API_35");
+    assert_eq!(app.emu.stopped(), vec!["Pixel_8_API_35".to_owned()]);
+}
+
+#[tokio::test]
+async fn release_idle_emulators_keeps_emulator_with_recent_run_observation_or_active_run() {
+    let app = setup_test_app().await;
+    let now = Utc::now();
+
+    app.adb.set_devices(vec![DiscoveredAdbDevice {
+        endpoint: "emulator-5554".to_owned(),
+        transport_type: AdbTransportKind::Emulator,
+        auth_state: AdbAuthState::Authorized,
+        model: Some("sdk_gphone64_x86_64".to_owned()),
+        product: None,
+        device_name: None,
+        transport_id: Some("1".to_owned()),
+    }]);
+    app.adb.set_probe(
+        "emulator-5554",
+        DeviceIdentityProbe {
+            hardware_serial: Some("EMULATOR5554".to_owned()),
+            android_id: Some("1122334455667788".to_owned()),
+            manufacturer: Some("Google".to_owned()),
+            model: Some("sdk_gphone64_x86_64".to_owned()),
+            android_version: Some("15".to_owned()),
+            sdk_int: Some(35),
+            is_emulator: true,
+            avd_name: Some("Pixel_8_API_35".to_owned()),
+        },
+    );
+
+    let disc = app.service.discover_devices(None).await.expect("discover");
+    let emu_id = disc.devices[0].id.clone();
+
+    send_json(
+        &app.router,
+        Method::PUT,
+        "/allocation-policy",
+        Some(json!({ "idle_emulator_release_seconds": 60 })),
+    )
+    .await;
+
+    let DbPool::Sqlite(pool) = &app.db else {
+        panic!("expected sqlite");
+    };
+    let stale_ts = (now - Duration::seconds(300)).to_rfc3339();
+    let recent_ts = (now - Duration::seconds(10)).to_rfc3339();
+
+    sqlx::query("UPDATE devices SET created_at = ? WHERE id = ?")
+        .bind(&stale_ts)
+        .bind(&emu_id)
+        .execute(pool)
+        .await
+        .expect("update device");
+    sqlx::query("UPDATE device_transports SET last_connected_at = ? WHERE device_id = ?")
+        .bind(&stale_ts)
+        .bind(&emu_id)
+        .execute(pool)
+        .await
+        .expect("update transport");
+
+    // 1. Recent completed run prevents release
+    sqlx::query(
+        "INSERT INTO runs (id, device_id, status, finished_at, created_at, updated_at) VALUES (?, ?, 'completed', ?, ?, ?)",
+    )
+    .bind("run-recent-1")
+    .bind(&emu_id)
+    .bind(&recent_ts)
+    .bind(&stale_ts)
+    .bind(&recent_ts)
+    .execute(pool)
+    .await
+    .expect("insert recent run");
+
+    let stopped = app
+        .service
+        .release_idle_emulators(now)
+        .await
+        .expect("release check 1");
+    assert!(stopped.is_empty());
+    assert!(app.emu.stopped().is_empty());
+
+    // 2. Make the run stale, insert a recent action_observations row -> still kept
+    sqlx::query("UPDATE runs SET finished_at = ?, updated_at = ? WHERE id = 'run-recent-1'")
+        .bind(&stale_ts)
+        .bind(&stale_ts)
+        .execute(pool)
+        .await
+        .expect("age run");
+    sqlx::query(
+        "INSERT INTO action_observations (id, device_id, package_name, action_type, outcome_kind, observed_at, created_at) VALUES (?, ?, 'com.asodya.test', 'tap', 'expected', ?, ?)",
+    )
+    .bind("obs-recent-1")
+    .bind(&emu_id)
+    .bind(&recent_ts)
+    .bind(&recent_ts)
+    .execute(pool)
+    .await
+    .expect("insert recent observation");
+
+    let stopped = app
+        .service
+        .release_idle_emulators(now)
+        .await
+        .expect("release check 2");
+    assert!(stopped.is_empty());
+    assert!(app.emu.stopped().is_empty());
+
+    // 3. Age the observation and add an active run -> still kept
+    sqlx::query("UPDATE action_observations SET observed_at = ? WHERE id = 'obs-recent-1'")
+        .bind(&stale_ts)
+        .execute(pool)
+        .await
+        .expect("age observation");
+    sqlx::query(
+        "INSERT INTO runs (id, device_id, status, created_at, updated_at) VALUES (?, ?, 'running', ?, ?)",
+    )
+    .bind("run-active-1")
+    .bind(&emu_id)
+    .bind(&stale_ts)
+    .bind(&stale_ts)
+    .execute(pool)
+    .await
+    .expect("insert active run");
+
+    let stopped = app
+        .service
+        .release_idle_emulators(now)
+        .await
+        .expect("release check 3");
+    assert!(stopped.is_empty());
+    assert!(app.emu.stopped().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_managed_emulators_stops_all_running_avds() {
+    let temp = TempDir::new().expect("temp dir");
+    let db_path = temp.path().join("shutdown_test.db");
+    let mut env = HashMap::new();
+    env.insert(
+        "AUTODROID_SQLITE_PATH".to_owned(),
+        db_path.to_string_lossy().into_owned(),
+    );
+    let settings = Settings::from_map(ServiceKind::Engine, &env).expect("settings");
+    let db = DbPool::connect(&settings).await.expect("connect sqlite");
+    let adb = MockAdbClient::new();
+    let emu = MockEmulatorManager::new(
+        HostCapacity {
+            cpu_percent: 25.0,
+            cpu_cores: 8,
+            total_memory_mb: 16384,
+            available_memory_mb: 8192,
+            used_memory_mb: 8192,
+            running_emulators: 2,
+            source: "mock".to_owned(),
+        },
+        vec![
+            AvdInfo {
+                name: "Pixel_8_API_35".to_owned(),
+                is_running: true,
+                running_serial: Some("emulator-5554".to_owned()),
+            },
+            AvdInfo {
+                name: "Pixel_7_API_34".to_owned(),
+                is_running: true,
+                running_serial: Some("emulator-5556".to_owned()),
+            },
+            AvdInfo {
+                name: "Pixel_Idle_Offline".to_owned(),
+                is_running: false,
+                running_serial: None,
+            },
+        ],
+    );
+    let service = DeviceService::with_adapters(
+        db.clone(),
+        Arc::new(adb),
+        Arc::new(emu.clone()),
+        Arc::new(ExperimentalIosStub::new()),
+    );
+
+    let results = service.shutdown_managed_emulators().await;
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.stopped));
+    assert_eq!(
+        emu.stopped(),
+        vec!["Pixel_8_API_35".to_owned(), "Pixel_7_API_34".to_owned()]
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn discover_devices_preserves_last_connected_at_when_already_authorized() {
+    let app = setup_test_app().await;
+
+    app.adb.set_devices(vec![DiscoveredAdbDevice {
+        endpoint: "emulator-5554".to_owned(),
+        transport_type: AdbTransportKind::Emulator,
+        auth_state: AdbAuthState::Authorized,
+        model: Some("sdk_gphone64_x86_64".to_owned()),
+        product: None,
+        device_name: None,
+        transport_id: Some("1".to_owned()),
+    }]);
+    app.adb.set_probe(
+        "emulator-5554",
+        DeviceIdentityProbe {
+            hardware_serial: Some("EMULATOR5554".to_owned()),
+            android_id: Some("1122334455667788".to_owned()),
+            manufacturer: Some("Google".to_owned()),
+            model: Some("sdk_gphone64_x86_64".to_owned()),
+            android_version: Some("15".to_owned()),
+            sdk_int: Some(35),
+            is_emulator: true,
+            avd_name: Some("Pixel_8_API_35".to_owned()),
+        },
+    );
+
+    let first = app.service.discover_devices(None).await.expect("discover 1");
+    let emu_id = first.devices[0].id.clone();
+
+    send_json(
+        &app.router,
+        Method::PUT,
+        "/allocation-policy",
+        Some(json!({ "idle_emulator_release_seconds": 60 })),
+    )
+    .await;
+
+    let stale_ts =
+        (Utc::now() - Duration::seconds(120)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let DbPool::Sqlite(pool) = &app.db else {
+        panic!("expected sqlite");
+    };
+    sqlx::query("UPDATE devices SET created_at = ? WHERE id = ?")
+        .bind(&stale_ts)
+        .bind(&emu_id)
+        .execute(pool)
+        .await
+        .expect("backdate created_at");
+    sqlx::query("UPDATE device_transports SET last_connected_at = ? WHERE device_id = ?")
+        .bind(&stale_ts)
+        .bind(&emu_id)
+        .execute(pool)
+        .await
+        .expect("backdate last_connected_at");
+
+    // Second discovery poll on already-authorized transport must not refresh last_connected_at.
+    let second = app.service.discover_devices(None).await.expect("discover 2");
+    assert_eq!(
+        second.devices[0].transports[0].last_connected_at.as_deref(),
+        Some(stale_ts.as_str())
+    );
+
+    // release_idle_emulators must now stop the emulator despite the fresh discovery poll.
+    let stopped = app
+        .service
+        .release_idle_emulators(Utc::now())
+        .await
+        .expect("release idle");
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0].avd_name, "Pixel_8_API_35");
+    assert_eq!(app.emu.stopped(), vec!["Pixel_8_API_35".to_owned()]);
+}
+
+#[tokio::test]
+async fn clear_text_keycombination_and_push_file_action_classification() {
+    let app = setup_test_app().await;
+
+    app.adb.set_devices(vec![DiscoveredAdbDevice {
+        endpoint: "USB-ACT-01".to_owned(),
+        transport_type: AdbTransportKind::Usb,
+        auth_state: AdbAuthState::Authorized,
+        model: Some("Pixel_8".to_owned()),
+        product: None,
+        device_name: None,
+        transport_id: Some("1".to_owned()),
+    }]);
+    app.adb.set_probe(
+        "USB-ACT-01",
+        DeviceIdentityProbe {
+            hardware_serial: Some("HW-ACT-01".to_owned()),
+            android_id: Some("aid-act-01".to_owned()),
+            manufacturer: Some("Google".to_owned()),
+            model: Some("Pixel_8".to_owned()),
+            android_version: Some("15".to_owned()),
+            sdk_int: Some(35),
+            is_emulator: false,
+            avd_name: None,
+        },
+    );
+
+    let (_, disc) = send_json(&app.router, Method::POST, "/devices/discover", None).await;
+    let dev_id = disc["data"]["devices"][0]["id"]
+        .as_str()
+        .expect("device id")
+        .to_owned();
+
+    // 1. push_file is non-interactive: must NOT trigger dump_hierarchy before or after.
+    let (status, push_res) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{dev_id}/actions"),
+        Some(json!({
+            "action": {
+                "type": "push_file",
+                "local_path": "/tmp/sample.jpg",
+                "remote_path": "/sdcard/Download/sample.jpg",
+                "scan_media": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(push_res["data"]["output"]["action"], "push_file");
+    assert_eq!(
+        app.adb.executed_actions(),
+        vec![("USB-ACT-01".to_owned(), "push_file".to_owned())]
+    );
+
+    // 2. clear_text is interactive: triggers dump_hierarchy before and after.
+    let (status, clear_res) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{dev_id}/actions"),
+        Some(json!({ "action": { "type": "clear_text" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(clear_res["data"]["output"]["action"], "clear_text");
+    let actions = app.adb.executed_actions();
+    assert_eq!(
+        &actions[1..],
+        &[
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+            ("USB-ACT-01".to_owned(), "clear_text".to_owned()),
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+        ]
+    );
+
+    // 3. keycombination is interactive: triggers dump_hierarchy before and after.
+    let (status, combo_res) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{dev_id}/actions"),
+        Some(json!({
+            "action": {
+                "type": "keycombination",
+                "keycodes": ["113", "29"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(combo_res["data"]["output"]["action"], "keycombination");
+    let actions = app.adb.executed_actions();
+    assert_eq!(
+        &actions[4..],
+        &[
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+            ("USB-ACT-01".to_owned(), "keycombination".to_owned()),
+            ("USB-ACT-01".to_owned(), "dump_hierarchy".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn registered_browser_profile_is_one_unselected_cdp_target_after_discovery() {
+    let app = setup_devices(true).await;
+    let (status, body) = send_json(
+        &app.router,
+        Method::POST,
+        "/devices/browser-profiles",
+        Some(json!({"display_name":"Fixture Chromium"})),
+    )
+    .await;
+    assert!(status.is_success(), "registration failed: {body}");
+    let profile = &body["data"];
+    let id = profile["id"].as_str().expect("profile id");
+    assert_eq!(profile["platform"], "browser");
+    assert_eq!(profile["manual_selected"], false);
+    assert_eq!(profile["automatic_allocation"], false);
+    assert_eq!(profile["transports"][0]["transport_type"], "cdp");
+
+    let (status, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/devices/{id}"),
+        Some(json!({"manual_selected":true})),
+    )
+    .await;
+    assert!(status.is_success());
+    let (status, _) = send_json(&app.router, Method::POST, "/devices/discover", None).await;
+    assert!(status.is_success());
+    let (_, list) = send_json(&app.router, Method::GET, "/devices", None).await;
+    let matches: Vec<_> = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["id"] == id)
+        .collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["manual_selected"], true);
+    assert_eq!(matches[0]["state"], "authorized");
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_queue_resumes_a_previously_blocked_click() {
+    assert_browser_queue_gate(BrowserGateScenario::BeforeClick).await;
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_queue_preserves_a_click_sent_before_sign_in() {
+    assert_browser_queue_gate(BrowserGateScenario::AfterClick).await;
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_queue_stops_for_an_unfamiliar_dialog() {
+    assert_browser_queue_gate(BrowserGateScenario::Decision).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum BrowserGateScenario {
+    BeforeClick,
+    AfterClick,
+    Decision,
+}
+
+async fn assert_browser_queue_gate(scenario: BrowserGateScenario) {
+    use autodroid::domain::services::queue::QueueService;
+    use autodroid::domain::tasks::{DispatcherConfig, DispatcherTask};
+    use axum::{response::Html, routing::get};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let app = setup_devices(true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let completed_by_user = Arc::new(AtomicBool::new(false));
+    let flag = completed_by_user.clone();
+    let site = axum::Router::new()
+        .route(
+            "/",
+            get(move || async move {
+                let gate = match scenario {
+                    BrowserGateScenario::Decision => {
+                        "<dialog open>Choose your contact preference</dialog>"
+                    }
+                    BrowserGateScenario::BeforeClick => "<input type='password'>",
+                    BrowserGateScenario::AfterClick => "",
+                };
+                Html(format!(
+                    "{gate}{}",
+                    include_str!("fixtures/browser_queue_gate.html")
+                ))
+            }),
+        )
+        .route(
+            "/operator-completed",
+            get(move || {
+                let ok = flag.load(Ordering::SeqCst);
+                async move { axum::Json(ok) }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, site).await.unwrap() });
+
+    let (_, profile) = send_json(
+        &app.router,
+        Method::POST,
+        "/devices/browser-profiles",
+        Some(json!({"display_name":"Queue fixture"})),
+    )
+    .await;
+    let id = profile["data"]["id"].as_str().expect("registered profile");
+    let (status, _) = send_json(
+        &app.router,
+        Method::PATCH,
+        &format!("/devices/{id}"),
+        Some(json!({"manual_selected":true})),
+    )
+    .await;
+    assert!(status.is_success());
+    let (_, landing) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/browser-actions"),
+        Some(json!({"action_type":"navigate","params":{"url":origin}})),
+    )
+    .await;
+    assert_eq!(
+        landing["data"]["screen"]["package_name"], origin,
+        "{landing}"
+    );
+    let (status, flow) = send_json(
+        &app.router,
+        Method::POST,
+        "/flows",
+        Some(json!({"name":"Submit fixture","package_name":origin,
+            "steps":[{"name":"Submit","action_type":"click_selector","selector":{"css":"#submit"}}]})),
+    )
+    .await;
+    assert!(status.is_success(), "{flow}");
+    let (status, run) = send_json(
+        &app.router,
+        Method::POST,
+        "/runs",
+        Some(json!({"flow_id":flow["data"]["id"],"device_id":id})),
+    )
+    .await;
+    assert!(status.is_success(), "{run}");
+    let run_id = run["data"]["id"].as_str().expect("run id");
+    let dispatcher = DispatcherTask::new(
+        app.service.clone(),
+        QueueService::new(app.db.clone()).with_devices(app.service.clone()),
+        DispatcherConfig {
+            auto_discover: false,
+            ..Default::default()
+        },
+    );
+    dispatcher.run_once().await;
+    dispatcher.wait_active_workers().await;
+    let (_, detail) = send_json(&app.router, Method::GET, &format!("/runs/{run_id}"), None).await;
+    let expected = if scenario == BrowserGateScenario::Decision {
+        "waiting_for_decision"
+    } else {
+        "waiting_for_sign_in"
+    };
+    assert_eq!(detail["data"]["status"], expected, "{detail}");
+    if scenario != BrowserGateScenario::Decision {
+        let path = format!("/runs/{run_id}/resume");
+        let (status, _) = send_json(&app.router, Method::POST, &path, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = send_json(
+            &app.router,
+            Method::POST,
+            &path,
+            Some(json!({"sign_in_detected":false,"observed_screen":{}})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "live verification wins over stale input"
+        );
+        // The fixture stands in for a person finishing the mock page's sign-in.
+        completed_by_user.store(true, Ordering::SeqCst);
+        let actions = format!("/devices/{id}/browser-actions");
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (_, result) = send_json(
+                    &app.router,
+                    Method::POST,
+                    &actions,
+                    Some(json!({"action_type":"dump_dom"})),
+                )
+                .await;
+                if result["data"]["screen"]["metadata"]["gate"].is_null() {
+                    break result;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Clearing the DOM prompt does not release the human reservation.
+        let (status, _) = send_json(
+            &app.router,
+            Method::POST,
+            &actions,
+            Some(json!({"action_type":"click_selector","selector":{"css":"#submit"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let clicks_before = if scenario == BrowserGateScenario::BeforeClick {
+            "Submissions: 0"
+        } else {
+            "Submissions: 1"
+        };
+        assert!(
+            observed["data"]["screen"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["text"] == clicks_before),
+            "{observed}"
+        );
+        let (status, result) = send_json(&app.router, Method::POST, &path, Some(json!({}))).await;
+        assert!(status.is_success(), "{result}");
+        dispatcher.run_once().await;
+        dispatcher.wait_active_workers().await;
+        let (_, detail) =
+            send_json(&app.router, Method::GET, &format!("/runs/{run_id}"), None).await;
+        assert_eq!(detail["data"]["status"], "completed", "{detail}");
+        let (_, result) = send_json(
+            &app.router,
+            Method::POST,
+            &actions,
+            Some(json!({"action_type":"dump_dom"})),
+        )
+        .await;
+        assert!(
+            result["data"]["screen"]["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["text"] == "Submissions: 1"),
+            "{result}"
+        );
+    }
+    let (status, _) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/stop-browser"),
+        None,
+    )
+    .await;
+    assert!(status.is_success());
+}
+
+#[tokio::test]
+#[ignore = "requires headed Chrome/Chromium; run under xvfb-run on Linux"]
+async fn browser_flow_continues_on_the_declared_origin_after_redirect() {
+    use axum::{
+        response::{Html, Redirect},
+        routing::get,
+    };
+    let app = setup_devices(true).await;
+    let landing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let entry = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let landing_origin = format!("http://{}", landing.local_addr().unwrap());
+    let entry_origin = format!("http://{}", entry.local_addr().unwrap());
+    let router = axum::Router::new().route(
+        "/form",
+        get(|| async { Html(include_str!("fixtures/browser_external_flow.html")) }),
+    );
+    tokio::spawn(async move { axum::serve(landing, router).await.unwrap() });
+    let target_url = format!("{landing_origin}/form");
+    let router = axum::Router::new()
+        .route("/", get(|| async { Html("<title>Board</title>") }))
+        .route(
+            "/vacancy",
+            get(move || async move { Redirect::temporary(&target_url) }),
+        );
+    tokio::spawn(async move { axum::serve(entry, router).await.unwrap() });
+    let (_, profile) = send_json(
+        &app.router,
+        Method::POST,
+        "/devices/browser-profiles",
+        Some(json!({"display_name":"Fixture flow"})),
+    )
+    .await;
+    let id = profile["data"]["id"].as_str().unwrap();
+    let exact = "  São Paulo ภาษาไทย 𠀋  ";
+    let (status,flow) = send_json(&app.router,Method::POST,"/flows",Some(json!({
+        "name":"Open external form","package_name":entry_origin,
+        "steps":[
+            {"name":"Open listing","action_type":"navigate","params":{"url":format!("{entry_origin}/vacancy")}},
+            {"name":"Fill external application","action_type":"fill_text","selector":{"css":"#name"},
+             "params":{"expected_origin":landing_origin,"text":exact}},
+            {"name":"Continue on external site","action_type":"click_selector","selector":{"css":"#done"},
+             "params":{"expected_origin":landing_origin}}
+        ]
+    }))).await;
+    assert!(status.is_success(), "{flow}");
+    let flow_id = flow["data"]["id"].as_str().unwrap();
+    let (_, result) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/flows/{flow_id}/execute"),
+        Some(json!({"device_id":id})),
+    )
+    .await;
+    assert_eq!(result["data"]["status"], "completed", "{result}");
+    let (_, snapshot) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/browser-actions"),
+        Some(json!({"action_type":"dump_dom"})),
+    )
+    .await;
+    assert_eq!(snapshot["data"]["screen"]["package_name"], landing_origin);
+    let expected_echo = json!(exact).to_string();
+    assert!(
+        snapshot["data"]["screen"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["text"].as_str() == Some(expected_echo.as_str()))
+    );
+    let (status,decision) = send_json(&app.router,Method::POST,&format!("/devices/{id}/browser-actions"),Some(json!({"action_type":"click_selector","selector":{"css":"#submit-screening"},"params":{"expected_origin":landing_origin}}))).await;
+    assert!(status.is_success(), "{decision}");
+    assert_eq!(decision["message"]["code"], "waiting_for_decision");
+    let metadata = &decision["data"]["screen"]["metadata"];
+    assert_eq!(metadata["question"], "Work permit?");
+    assert_eq!(metadata["options"], json!(["Yes", "No"]));
+    let (status, _) = send_json(
+        &app.router,
+        Method::POST,
+        &format!("/devices/{id}/stop-browser"),
+        None,
+    )
+    .await;
+    assert!(status.is_success());
 }

@@ -1,6 +1,6 @@
 # AutoDroid v2
 
-AutoDroid v2 is a Rust backend for Android device automation and cloud fleet management. It exposes all operations through HTTP APIs and does not ship a user-facing CLI.
+AutoDroid v2 is a Rust backend for Android device automation, optional Chromium targets and cloud fleet management. It exposes all operations through HTTP APIs and does not ship a user-facing CLI.
 
 ## Services
 
@@ -36,6 +36,52 @@ lib/
 | FreeBSD (`x86_64`, `arm64`) | Required, supported | Not supported | Uses `pkg install android-tools` (managed by `pkg`) |
 
 Android automation is the primary Delivery 1 target. iPhone support is optional and experimental outside the core Android workflow.
+
+## Chromium targets (Linux and macOS)
+
+Use the local engine in a graphical desktop session with Chrome or Chromium installed. Add
+`browser_enabled=true` to `engine.conf`. The engine opens a visible window on the first browser
+action. In this mode, operational API requests use the local engine access policy. Native clients
+on loopback can connect directly. Remote clients must supply the configured
+`AUTODROID_LOCAL_TOKEN` bearer token. Health, readiness and version remain public.
+
+1. Register a profile with `POST /devices/browser-profiles` and `{"display_name":"Work browser"}`.
+   The returned device ID also appears in `GET /devices`. Each profile has its own storage and
+   session. Select its device ID for queued work using the existing allocation and run APIs.
+2. Send actions to `POST /devices/{device_id}/browser-actions`. For example, first send
+   `{"action_type":"navigate","params":{"url":"https://example.org/form"}}`, then
+   `{"action_type":"fill_text","selector":{"css":"#name"},"params":{"text":"A. García"}}`.
+   Browser flows use the website origin, including the scheme and any nondefault port, as
+   `package_name`. If a form redirects or opens a new tab on another site, inspect the returned
+   origin. Declare that origin in `params.expected_origin` on subsequent saved steps that act
+   there. For a click that only navigates, set `selector.replay_safe=true` if the route planner
+   may replay it. Leave that flag unset for submissions and other side effects.
+3. Complete login and verification yourself in the visible window. When a queued run pauses,
+   use the existing explicit resume operation after completing the requested step.
+4. Stop the managed browser with `POST /devices/{device_id}/stop-browser`. The profile stays
+   on disk for the next run. The site controls session expiry.
+
+| Action | Arguments |
+| --- | --- |
+| `navigate` | `params.url` (HTTP or HTTPS) |
+| `click_selector`, `click_text` | `selector.css` or exact `selector.text`, respectively |
+| `fill_text`, `select_option` | `selector.css` and `params.text` or `params.value`, respectively |
+| `upload_file` | File input `selector.css` and a relative `params.path` inside the upload directory |
+| `wait_for_selector` | `selector.css`, optional `params.timeout_ms` |
+| `dump_dom` | Returns the structured screen snapshot |
+| `screen_capture` | Returns a screen snapshot and a base64-encoded PNG |
+
+Snapshots describe the top-level document. Controls inside embedded frames and closed shadow
+trees may require manual interaction. Visible login and verification signals, dialogs and unanswered
+required form controls can trigger a handoff. Do not rely on a snapshot to confirm a successful
+submission. Configure the expected confirmation screen when the result matters.
+
+The engine discovers common browser installation paths. Use `browser_executable` in
+`engine.conf` to select a different executable. Dedicated profile directories default to
+`var/browser-profiles`. Stage files intended for upload under `var/browser-uploads`.
+Set `browser_profile_root` or `browser_upload_root` to change these directories. Relative
+paths resolve from the engine working directory. Keep the upload root separate from the
+profile root. Each host runs the native build of the same Rust engine.
 
 ## Guided Installation and Removal
 

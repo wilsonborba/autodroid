@@ -57,6 +57,13 @@ impl AppState {
             ),
             None => DeviceService::new(system.db().clone()),
         };
+        let devices = if system.settings().browser.enabled {
+            devices.with_browser(crate::domain::services::devices::browser_adapter(
+                system.settings().browser.clone(),
+            ))
+        } else {
+            devices
+        };
         let (queue_events, _) = broadcast::channel(DEFAULT_QUEUE_EVENTS_CAPACITY);
         Self {
             system,
@@ -106,8 +113,13 @@ pub async fn local_engine_guard(
         .map(|info| info.0.ip());
     let local_token = state.system.settings().local_token();
 
+    // A page in the managed browser runs on this host too. Loopback alone
+    // authorizes native callers, never a request originating in web content.
+    let from_browser = state.system.settings().browser.enabled
+        && (req.headers().contains_key("origin") || req.headers().contains_key("sec-fetch-mode"));
     if let Some(ip) = connect_ip
         && ip.is_loopback()
+        && !from_browser
     {
         return Ok(next.run(req).await);
     }
@@ -135,7 +147,7 @@ pub async fn local_engine_guard(
         ));
     }
 
-    if connect_ip.is_some() {
+    if connect_ip.is_some() || state.system.settings().browser.enabled {
         return Err(ApiError::forbidden(
             "local_access_forbidden",
             "This endpoint is restricted to loopback access on the local engine host.",

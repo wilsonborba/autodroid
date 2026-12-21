@@ -9,11 +9,13 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::core::logs::{self, Redactor};
+use crate::core::settings::BrowserConfig;
 use crate::dal::DbPool;
 use crate::dal::local::adb::{
     AdbAction, AdbClient, AdbError, AdbTransportKind, CommandAdbClient, DeviceIdentityProbe,
     DiscoveredAdbDevice, WifiConnectRequest, WifiPairRequest,
 };
+use crate::dal::local::browser::{BrowserAdapter, BrowserError, BrowserResult};
 use crate::dal::local::emulator::{
     EmulatorError, EmulatorManager, EmulatorStartResult, EmulatorStopResult, HostCapacity,
     LocalEmulatorManager, validate_avd_name,
@@ -79,16 +81,282 @@ impl From<EmulatorError> for DeviceServiceError {
 #[derive(Clone)]
 pub struct DeviceService {
     db: DbPool,
+    browser: Option<BrowserAdapter>,
     adb: Arc<dyn AdbClient>,
     emulator: Arc<dyn EmulatorManager>,
     ios: Arc<dyn IosDeviceAdapter>,
     redactor: Redactor,
 }
 
+pub(crate) fn browser_adapter(cfg: BrowserConfig) -> BrowserAdapter {
+    BrowserAdapter::new(cfg.profile_root, cfg.upload_root, cfg.executable)
+}
+
+pub(crate) fn is_browser(device_id: &str) -> bool {
+    device_id
+        .strip_prefix("browser-")
+        .is_some_and(|id| Uuid::parse_str(id).is_ok())
+}
+
+pub(crate) fn browser_origin(package: Option<&str>) -> bool {
+    package.is_some_and(|s| {
+        s.starts_with("https://") || s.starts_with("http://") || s == "about:blank"
+    })
+}
+
+// A learned route may reuse only explicitly safe clicks. Form values and files belong to one run.
+pub(crate) fn browser_replay_allowed(action: &str, selector: &Value) -> bool {
+    action == "launch_app"
+        || (matches!(action, "click_selector" | "click_text") && selector["replay_safe"] == true)
+}
+
+pub(crate) fn browser_flow_params(mut params: Value, package: &str) -> Value {
+    if !params.is_object() {
+        params = json!({});
+    }
+    if params["expected_origin"].as_str().is_none() {
+        params["expected_origin"] = Value::String(package.to_owned());
+    }
+    params
+}
+
 impl DeviceService {
+    pub(crate) fn browser_enabled(&self) -> bool {
+        self.browser.is_some()
+    }
+
+    pub async fn shutdown_browsers(&self) {
+        if let Some(browser) = &self.browser {
+            browser.shutdown().await;
+        }
+    }
+
+    pub fn with_browser(mut self, browser: BrowserAdapter) -> Self {
+        self.browser = Some(browser);
+        self
+    }
+
+    pub async fn register_browser(
+        &self,
+        name: &str,
+        user: Option<&str>,
+    ) -> Result<Device, DeviceServiceError> {
+        self.enabled_browser()?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 128 {
+            return Err(DeviceServiceError::BadRequest(
+                "Use a browser profile name of 1 to 128 characters.".into(),
+            ));
+        }
+        let id = format!("browser-{}", Uuid::new_v4());
+        let transport = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        const DEVICE: &str = "INSERT INTO devices
+          (id, serial, user_uuid_id, display_name, platform, state, active_transport_id, created_at, updated_at)
+          VALUES ($1, $1, $2, $3, 'browser', 'authorized', $4, $5, $5)";
+        const TRANSPORT: &str = "INSERT INTO device_transports
+          (id, device_id, transport_type, endpoint, state, created_at, updated_at)
+          VALUES ($1, $2, 'cdp', $2, 'authorized', $3, $3)";
+        match &self.db {
+            DbPool::Sqlite(pool) => {
+                let mut tx = pool.begin().await?;
+                let timestamp = fmt_ts(now);
+                sqlx::query(DEVICE)
+                    .bind(&id)
+                    .bind(user)
+                    .bind(name)
+                    .bind(&transport)
+                    .bind(&timestamp)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(TRANSPORT)
+                    .bind(&transport)
+                    .bind(&id)
+                    .bind(&timestamp)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+            DbPool::Postgres(pool) => {
+                let mut tx = pool.begin().await?;
+                sqlx::query(DEVICE)
+                    .bind(&id)
+                    .bind(user)
+                    .bind(name)
+                    .bind(&transport)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(TRANSPORT)
+                    .bind(&transport)
+                    .bind(&id)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+            }
+        }
+        self.get_device(&id).await
+    }
+
+    pub(crate) async fn browser_for(
+        &self,
+        id: &str,
+    ) -> Result<&BrowserAdapter, DeviceServiceError> {
+        let device = self.get_device(id).await?;
+        if !is_browser(id) || device.platform != "browser" {
+            return Err(DeviceServiceError::BadRequest(
+                "A registered browser profile is required.".into(),
+            ));
+        }
+        self.enabled_browser()
+    }
+
+    fn enabled_browser(&self) -> Result<&BrowserAdapter, DeviceServiceError> {
+        self.browser
+            .as_ref()
+            .ok_or_else(|| DeviceServiceError::Conflict("Browser support is disabled.".into()))
+    }
+
+    // A human can clear the visible prompt before explicitly returning control.
+    // Keep this check separate from DOM detection and the queue's own resume path.
+    pub(crate) async fn check_browser_takeover(
+        &self,
+        id: &str,
+        action: &str,
+    ) -> Result<(), DeviceServiceError> {
+        if matches!(action, "dump_dom" | "screen_capture") {
+            return Ok(());
+        }
+        const RESERVED: &str = "SELECT EXISTS (SELECT 1 FROM runs WHERE reserved_device_id = $1
+            AND status IN ('waiting_for_sign_in','waiting_for_decision','paused_unknown_outcome'))";
+        let reserved: bool = match &self.db {
+            DbPool::Sqlite(pool) => {
+                sqlx::query_scalar(RESERVED)
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?
+            }
+            DbPool::Postgres(pool) => {
+                sqlx::query_scalar(RESERVED)
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await?
+            }
+        };
+        if reserved {
+            return Err(DeviceServiceError::Conflict(
+                "Browser reserved for manual intervention. Resume the run before issuing actions."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn browser_action(
+        &self,
+        id: &str,
+        action: &str,
+        selector: &Value,
+        params: &Value,
+    ) -> Result<BrowserResult, DeviceServiceError> {
+        let result = self.browser_dispatch(id, action, selector, params).await?;
+        if let Some(gate) = result.screen.metadata["gate"].as_str() {
+            return Err(DeviceServiceError::Conflict(gate.to_owned()));
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn browser_dispatch(
+        &self,
+        id: &str,
+        action: &str,
+        selector: &Value,
+        params: &Value,
+    ) -> Result<BrowserResult, DeviceServiceError> {
+        let browser = self.browser_for(id).await?;
+        let mut result = match browser.execute(id, action, selector, params).await {
+            Ok(result) => result,
+            Err(BrowserError::Gate(mut screen)) => {
+                screen.metadata["browser_action_sent"] = Value::Bool(false);
+                return Ok(BrowserResult {
+                    screen: *screen,
+                    png_base64: None,
+                });
+            }
+            Err(BrowserError::Invalid(message)) => {
+                return Err(DeviceServiceError::BadRequest(message.into()));
+            }
+            Err(err) => return Err(DeviceServiceError::External(err.to_string())),
+        };
+        result.screen.metadata["browser_action_sent"] = Value::Bool(true);
+        Ok(result)
+    }
+
+    pub async fn execute_browser_action(
+        &self,
+        id: &str,
+        request: &crate::domain::models::device::BrowserActionRequest,
+        user: Option<&str>,
+    ) -> Result<BrowserResult, DeviceServiceError> {
+        let started = Instant::now();
+        self.check_browser_takeover(id, &request.action_type)
+            .await?;
+        let browser = self.browser_for(id).await?;
+        let from_screen = Some(
+            browser
+                .snapshot(id)
+                .await
+                .map_err(|e| DeviceServiceError::External(e.to_string()))?,
+        );
+        let result = self
+            .browser_dispatch(id, &request.action_type, &request.selector, &request.params)
+            .await?;
+        if result.screen.metadata["browser_action_sent"] == false {
+            return Ok(result);
+        }
+        let observation = ScreenObservation {
+            id: None,
+            user_uuid_id: user.map(str::to_owned),
+            run_id: None,
+            device_id: Some(id.to_owned()),
+            package_name: result.screen.package_name.clone(),
+            app_version: None,
+            android_version: None,
+            from_screen,
+            from_screen_id: None,
+            to_screen: Some(result.screen.clone()),
+            to_screen_id: None,
+            expected_screen_id: None,
+            transition_id: None,
+            action_type: request.action_type.clone(),
+            selector: request.selector.clone(),
+            action_payload: json!({}),
+            outcome_kind: ActionOutcomeKind::CommandSent,
+            duration_ms: started.elapsed().as_millis() as i64,
+            recovery_ms: 0,
+            repeatable: browser_replay_allowed(&request.action_type, &request.selector),
+            is_dangerous: false,
+            is_relaunch: false,
+            context: json!({"source":"browser"}),
+            observed_at: Some(Utc::now()),
+        };
+        if let Err(err) = RecordingService::with_redactor(self.db.clone(), self.redactor.clone())
+            .record_observation(&observation)
+            .await
+        {
+            logs::warning(
+                "devices.recording",
+                &format!("Browser observation could not be recorded: {err}"),
+            );
+        }
+        Ok(result)
+    }
+
     pub fn new(db: DbPool) -> Self {
         Self {
             db,
+            browser: None,
             adb: Arc::new(CommandAdbClient::from_env()),
             emulator: Arc::new(LocalEmulatorManager::from_env()),
             ios: Arc::new(ExperimentalIosStub::new()),
@@ -104,6 +372,7 @@ impl DeviceService {
     ) -> Self {
         Self {
             db,
+            browser: None,
             adb,
             emulator,
             ios,
@@ -256,6 +525,9 @@ impl DeviceService {
     ) -> Result<(), DeviceServiceError> {
         let existing = self.list_devices().await?;
         for mut dev in existing {
+            if dev.platform == "browser" {
+                continue;
+            }
             let mut changed = false;
             for transport in &mut dev.transports {
                 if !seen_endpoints.contains(&transport.endpoint) && transport.state != "offline" {
@@ -435,6 +707,11 @@ impl DeviceService {
                 }
 
                 let target = self.get_device(&target_id).await?;
+                if target.platform != pending.platform {
+                    return Err(DeviceServiceError::BadRequest(
+                        "Cannot link different device platforms.".into(),
+                    ));
+                }
                 match &self.db {
                     DbPool::Sqlite(pool) => {
                         sqlite_link_devices(pool, &pending, &target, now).await?;
@@ -472,6 +749,11 @@ impl DeviceService {
         device_id: &str,
     ) -> Result<(Device, String, String), DeviceServiceError> {
         let device = self.get_device(device_id).await?;
+        if device.platform == "browser" {
+            return Err(DeviceServiceError::BadRequest(
+                "Use browser actions for browser profiles.".into(),
+            ));
+        }
         if device.identity_status == IdentityStatus::WaitingIdentityConfirmation {
             return Err(DeviceServiceError::Conflict(format!(
                 "Device '{device_id}' requires identity confirmation before executing actions."
@@ -492,6 +774,10 @@ impl DeviceService {
         &self,
         device_id: &str,
     ) -> Result<Option<(String, Option<String>)>, DeviceServiceError> {
+        if is_browser(device_id) {
+            let screen = self.capture_screen_snapshot(device_id, None).await?;
+            return Ok(screen.map(|s| (s.package_name, s.activity_name)));
+        }
         let (_device, endpoint, _) = self.resolve_authorized_endpoint(device_id).await?;
         Ok(self.adb.get_foreground_app(&endpoint).await?)
     }
@@ -501,6 +787,15 @@ impl DeviceService {
         device_id: &str,
         fallback_package: Option<&str>,
     ) -> Result<Option<ScreenSnapshot>, DeviceServiceError> {
+        if is_browser(device_id) {
+            return self
+                .browser_for(device_id)
+                .await?
+                .snapshot(device_id)
+                .await
+                .map(Some)
+                .map_err(|e| DeviceServiceError::External(e.to_string()));
+        }
         let (device, endpoint, _) = self.resolve_authorized_endpoint(device_id).await?;
         let (fg, snap) = self
             .capture_endpoint_snapshot(&endpoint, &device, fallback_package)
@@ -966,6 +1261,9 @@ impl DeviceService {
             {
                 continue;
             }
+            if device.platform == "browser" && !self.browser_enabled() {
+                continue;
+            }
             if !device.is_active {
                 skipped_reasons.push(format!("{}: inactive", device.id));
                 continue;
@@ -1402,6 +1700,30 @@ impl DeviceService {
         Ok(self.emulator.stop_avd(avd_name).await?)
     }
 
+    pub async fn shutdown_managed_emulators(&self) -> Vec<EmulatorStopResult> {
+        let results = self.emulator.stop_all_running_avds().await;
+        for result in &results {
+            if result.stopped {
+                logs::info(
+                    "devices.shutdown",
+                    &format!(
+                        "Stopped managed emulator '{}': {}",
+                        result.avd_name, result.message
+                    ),
+                );
+            } else {
+                logs::warning(
+                    "devices.shutdown",
+                    &format!(
+                        "Failed to stop managed emulator '{}': {}",
+                        result.avd_name, result.message
+                    ),
+                );
+            }
+        }
+        results
+    }
+
     pub async fn release_idle_emulators(
         &self,
         now: DateTime<Utc>,
@@ -1420,23 +1742,32 @@ impl DeviceService {
             let Some(avd_name) = device.avd_name.as_deref() else {
                 continue;
             };
-            let Some(last_seen_raw) = device.last_seen_at.as_deref() else {
-                continue;
-            };
-            let Ok(last_seen) = DateTime::parse_from_rfc3339(last_seen_raw) else {
-                continue;
-            };
-            let idle_seconds = now
-                .signed_duration_since(last_seen.with_timezone(&Utc))
-                .num_seconds();
-            if idle_seconds < policy.idle_emulator_release_seconds {
-                continue;
-            }
             let has_active_run = match &self.db {
                 DbPool::Sqlite(pool) => sqlite_device_has_active_run(pool, &device.id).await?,
                 DbPool::Postgres(pool) => pg_device_has_active_run(pool, &device.id).await?,
             };
             if has_active_run {
+                continue;
+            }
+            let db_activity = match &self.db {
+                DbPool::Sqlite(pool) => sqlite_device_latest_activity(pool, &device.id).await?,
+                DbPool::Postgres(pool) => pg_device_latest_activity(pool, &device.id).await?,
+            };
+            let transport_activity = device
+                .transports
+                .iter()
+                .filter_map(|t| t.last_connected_at.as_deref().and_then(parse_ts_utc))
+                .max();
+            let last_activity = [db_activity, transport_activity]
+                .into_iter()
+                .flatten()
+                .max()
+                .or_else(|| parse_ts_utc(&device.created_at));
+            let Some(last_activity) = last_activity else {
+                continue;
+            };
+            let idle_seconds = now.signed_duration_since(last_activity).num_seconds();
+            if idle_seconds < policy.idle_emulator_release_seconds {
                 continue;
             }
             if let Ok(stopped) = self.emulator.stop_avd(avd_name).await {
@@ -1558,7 +1889,9 @@ fn is_interactive_action(action: &AdbAction) -> bool {
             | AdbAction::Swipe { .. }
             | AdbAction::Drag { .. }
             | AdbAction::TypeText { .. }
+            | AdbAction::ClearText
             | AdbAction::Keyevent { .. }
+            | AdbAction::Keycombination { .. }
             | AdbAction::Back
             | AdbAction::Home
             | AdbAction::Recents
@@ -1654,6 +1987,12 @@ fn bool_to_i64(value: bool) -> i64 {
 
 fn fmt_ts(ts: DateTime<Utc>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn parse_ts_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
 }
 
 fn map_unique_error(err: sqlx::Error, msg: String) -> DeviceServiceError {
@@ -1804,24 +2143,33 @@ async fn sqlite_upsert_discovered(
     now: DateTime<Utc>,
 ) -> Result<UpsertOutcome, DeviceServiceError> {
     let now_str = fmt_ts(now);
-    let existing_transport: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, device_id FROM device_transports WHERE transport_type = ? AND endpoint = ?",
+    let existing_transport: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, device_id, state FROM device_transports WHERE transport_type = ? AND endpoint = ?",
     )
     .bind(item.transport_type.as_str())
     .bind(&item.endpoint)
     .fetch_optional(pool)
     .await?;
 
-    if let Some((transport_id, device_id)) = existing_transport {
-        sqlx::query(
-            "UPDATE device_transports SET state = ?, last_connected_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(item.auth_state.as_str())
-        .bind(&now_str)
-        .bind(&now_str)
-        .bind(&transport_id)
-        .execute(pool)
-        .await?;
+    if let Some((transport_id, device_id, prev_state)) = existing_transport {
+        if prev_state != item.auth_state.as_str() && item.auth_state.is_authorized() {
+            sqlx::query(
+                "UPDATE device_transports SET state = ?, last_connected_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(item.auth_state.as_str())
+            .bind(&now_str)
+            .bind(&now_str)
+            .bind(&transport_id)
+            .execute(pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE device_transports SET state = ?, updated_at = ? WHERE id = ?")
+                .bind(item.auth_state.as_str())
+                .bind(&now_str)
+                .bind(&transport_id)
+                .execute(pool)
+                .await?;
+        }
 
         if let Some(probe) = probe {
             let hw = normalize_id(probe.hardware_serial.as_deref());
@@ -2290,6 +2638,30 @@ async fn sqlite_device_has_active_run(
     Ok(count > 0)
 }
 
+async fn sqlite_device_latest_activity(
+    pool: &SqlitePool,
+    device_id: &str,
+) -> Result<Option<DateTime<Utc>>, DeviceServiceError> {
+    let run_timestamps: Vec<String> = sqlx::query_scalar(
+        "SELECT COALESCE(finished_at, updated_at, created_at) FROM runs WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_all(pool)
+    .await?;
+
+    let obs_timestamps: Vec<String> =
+        sqlx::query_scalar("SELECT observed_at FROM action_observations WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_all(pool)
+            .await?;
+
+    Ok(run_timestamps
+        .iter()
+        .chain(obs_timestamps.iter())
+        .filter_map(|raw| parse_ts_utc(raw))
+        .max())
+}
+
 // =========================================================================
 // PostgreSQL repository helpers
 // =========================================================================
@@ -2436,24 +2808,33 @@ async fn pg_upsert_discovered(
     user_uuid_id: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<UpsertOutcome, DeviceServiceError> {
-    let existing_transport: Option<(String, String)> = sqlx::query_as(
-        "SELECT id, device_id FROM device_transports WHERE transport_type = $1 AND endpoint = $2",
+    let existing_transport: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT id, device_id, state FROM device_transports WHERE transport_type = $1 AND endpoint = $2",
     )
     .bind(item.transport_type.as_str())
     .bind(&item.endpoint)
     .fetch_optional(pool)
     .await?;
 
-    if let Some((transport_id, device_id)) = existing_transport {
-        sqlx::query(
-            "UPDATE device_transports SET state = $1, last_connected_at = $2, updated_at = $3 WHERE id = $4",
-        )
-        .bind(item.auth_state.as_str())
-        .bind(now)
-        .bind(now)
-        .bind(&transport_id)
-        .execute(pool)
-        .await?;
+    if let Some((transport_id, device_id, prev_state)) = existing_transport {
+        if prev_state != item.auth_state.as_str() && item.auth_state.is_authorized() {
+            sqlx::query(
+                "UPDATE device_transports SET state = $1, last_connected_at = $2, updated_at = $3 WHERE id = $4",
+            )
+            .bind(item.auth_state.as_str())
+            .bind(now)
+            .bind(now)
+            .bind(&transport_id)
+            .execute(pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE device_transports SET state = $1, updated_at = $2 WHERE id = $3")
+                .bind(item.auth_state.as_str())
+                .bind(now)
+                .bind(&transport_id)
+                .execute(pool)
+                .await?;
+        }
 
         if let Some(probe) = probe {
             let hw = normalize_id(probe.hardware_serial.as_deref());
@@ -2933,9 +3314,48 @@ async fn pg_device_has_active_run(
     Ok(count > 0)
 }
 
+async fn pg_device_latest_activity(
+    pool: &PgPool,
+    device_id: &str,
+) -> Result<Option<DateTime<Utc>>, DeviceServiceError> {
+    let latest_run: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT MAX(COALESCE(finished_at, updated_at, created_at)) FROM runs WHERE device_id = $1",
+    )
+    .bind(device_id)
+    .fetch_one(pool)
+    .await?;
+
+    let latest_obs: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT MAX(observed_at) FROM action_observations WHERE device_id = $1")
+            .bind(device_id)
+            .fetch_one(pool)
+            .await?;
+
+    Ok([latest_run, latest_obs].into_iter().flatten().max())
+}
+
 fn unique_serial_for_insert(existing_devices: &[Device], candidate: &str) -> String {
     if !existing_devices.iter().any(|d| d.serial == candidate) {
         return candidate.to_owned();
     }
     format!("{candidate}_{}", Uuid::new_v4().simple())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_interactive_action;
+    use crate::dal::local::adb::AdbAction;
+
+    #[test]
+    fn interactive_classification_for_new_actions() {
+        assert!(is_interactive_action(&AdbAction::ClearText));
+        assert!(is_interactive_action(&AdbAction::Keycombination {
+            keycodes: vec!["113".to_owned(), "29".to_owned()],
+        }));
+        assert!(!is_interactive_action(&AdbAction::PushFile {
+            local_path: "/tmp/a.jpg".to_owned(),
+            remote_path: "/sdcard/Download/a.jpg".to_owned(),
+            scan_media: None,
+        }));
+    }
 }

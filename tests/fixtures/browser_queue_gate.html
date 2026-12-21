@@ -1,0 +1,22 @@
+<title>Queue fixture</title>
+<button id="submit">Submit</button>
+<p id="count">Submissions: 0</p>
+<script>
+  let submissions = 0;
+  let operatorDone = false;
+  document.querySelector('#submit').onclick = () => {
+    document.querySelector('#count').textContent = 'Submissions: ' + (++submissions);
+    if (!operatorDone) {
+      const gate = document.createElement('input');
+      gate.type = 'password';
+      document.body.append(gate);
+    }
+  };
+  const timer = setInterval(async () => {
+    if (await (await fetch('/operator-completed')).json()) {
+      operatorDone = true;
+      document.querySelector('input[type=password]')?.remove();
+      clearInterval(timer);
+    }
+  }, 60);
+</script>

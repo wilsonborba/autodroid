@@ -30,7 +30,9 @@ use crate::domain::models::queue::{
     RunEvent, RunProgress, RunStatus, RunStep, StepOutcomeKind, SubmitFeedbackRequest,
     SubmitRunRequest, UpdateInputSetRequest,
 };
-use crate::domain::services::devices::DeviceService;
+use crate::domain::services::devices::{
+    DeviceService, browser_origin, browser_replay_allowed, is_browser,
+};
 use crate::domain::services::recording::{
     RecordingService, compute_screen_fingerprint, match_screen, parse_elements_from_xml,
 };
@@ -493,6 +495,10 @@ fn is_run_eligible_for_device(
     now: DateTime<Utc>,
 ) -> bool {
     if run.status != RunStatus::Queued || run.claimed_by_worker.is_some() {
+        return false;
+    }
+    if run.flow_id.is_some() && browser_origin(run.current_app.as_deref()) != is_browser(device_id)
+    {
         return false;
     }
     if let Some(sched) = run.scheduled_for.as_deref()
@@ -1283,6 +1289,23 @@ impl QueueService {
             .unwrap_or_else(|| "api".to_owned());
         let input_payload = Value::Object(merged_inputs);
         let auto_continue = req.auto_continue_after_disconnect.unwrap_or(false);
+        if let Some(app) = flow_app.as_deref() {
+            let browser_flow = browser_origin(Some(app));
+            if req
+                .current_app
+                .as_deref()
+                .is_some_and(|app| browser_origin(Some(app)) != browser_flow)
+                || req
+                    .device_id
+                    .as_deref()
+                    .is_some_and(|id| is_browser(id) != browser_flow)
+            {
+                return Err(QueueError::bad_request(
+                    "incompatible_device",
+                    "Select a device compatible with the flow's platform.",
+                ));
+            }
+        }
         let current_app = req.current_app.or(flow_app);
         let target_devices_val = json!(target_device_ids);
         let target_groups_val = json!(target_group_ids);
@@ -3152,7 +3175,11 @@ impl QueueService {
 
         let mut req = req;
         let run = self.get_run(run_id).await?;
-        if req.observed_screen.is_none()
+        if req.target_gone != Some(true)
+            && let Some(verified) = self.verified_browser_resume(&run).await?
+        {
+            req.observed_screen = Some(verified);
+        } else if req.observed_screen.is_none()
             && let Some(live) = self.observe_device_context(&run).await
         {
             req.observed_screen = Some(live.observed_screen);
@@ -3540,7 +3567,10 @@ impl QueueService {
         // Try restoring via the known recorded_transitions graph first.
         if let (Some(curr_sid), Some(pkg)) = (current_screen_id.as_deref(), package_name.as_deref())
         {
-            let edges = self.load_transitions_for_package(pkg).await?;
+            let mut edges = self.load_transitions_for_package(pkg).await?;
+            if browser_origin(Some(pkg)) {
+                edges.retain(|e| browser_replay_allowed(&e.action_type, &e.selector));
+            }
             if let Some(steps) = find_graph_restore_path(&edges, curr_sid, target_sid)
                 && !steps.is_empty()
             {
@@ -3579,6 +3609,10 @@ impl QueueService {
                     to_screen_id: s.screen_id,
                     repeatable: true,
                 }
+            })
+            .filter(|step| {
+                !browser_origin(package_name.as_deref())
+                    || browser_replay_allowed(&step.action_type, &step.selector)
             })
             .collect();
 
@@ -3621,9 +3655,9 @@ impl QueueService {
             DbPool::Sqlite(pool) => {
                 let rows = sqlx::query(
                     "SELECT from_screen_id, to_screen_id, action_type, selector_json \
-                     FROM recorded_transitions WHERE package_name = ?",
+                     FROM recorded_transitions WHERE package_name = ? AND (? = 0 OR (repeatable = 1 AND is_dangerous = 0))",
                 )
-                .bind(package_name)
+                .bind(package_name).bind(browser_origin(Some(package_name)))
                 .fetch_all(pool)
                 .await?;
                 let mut edges = Vec::with_capacity(rows.len());
@@ -3641,9 +3675,9 @@ impl QueueService {
             DbPool::Postgres(pool) => {
                 let rows = sqlx::query(
                     "SELECT from_screen_id, to_screen_id, action_type, selector_json \
-                     FROM recorded_transitions WHERE package_name = $1",
+                     FROM recorded_transitions WHERE package_name = $1 AND (NOT $2 OR (repeatable AND NOT is_dangerous))",
                 )
-                .bind(package_name)
+                .bind(package_name).bind(browser_origin(Some(package_name)))
                 .fetch_all(pool)
                 .await?;
                 let mut edges = Vec::with_capacity(rows.len());
@@ -3687,7 +3721,12 @@ impl QueueService {
             ));
         }
 
-        if self.devices.is_some()
+        if req.target_gone != Some(true)
+            && let Some(verified) = self.verified_browser_resume(&run).await?
+        {
+            req.observed_screen = Some(verified);
+            req.sign_in_detected = Some(false);
+        } else if self.devices.is_some()
             && (req.observed_screen.is_none()
                 || (run.status == RunStatus::WaitingForSignIn && req.sign_in_detected.is_none()))
             && let Some(live) = self.observe_device_context(&run).await
@@ -4152,6 +4191,40 @@ impl QueueService {
         Ok(event)
     }
 
+    // A caller's cached observation cannot prove that a live browser prompt was cleared.
+    async fn verified_browser_resume(&self, run: &Run) -> Result<Option<Value>, QueueError> {
+        if !run
+            .reserved_device_id
+            .as_deref()
+            .or(run.device_id.as_deref())
+            .is_some_and(is_browser)
+        {
+            return Ok(None);
+        }
+        let live = self.observe_device_context(run).await.ok_or_else(|| {
+            QueueError::conflict(
+                "browser_unavailable",
+                "Cannot verify the current browser screen.",
+                None,
+            )
+        })?;
+        if live.sign_in_detected {
+            return Err(QueueError::conflict(
+                "sign_in_still_required",
+                "Complete verification in the browser before resuming.",
+                None,
+            ));
+        }
+        if live.observed_screen["gate"] == "waiting_for_decision" {
+            return Err(QueueError::conflict(
+                "browser_decision_required",
+                "Resolve the visible browser prompt before resuming.",
+                None,
+            ));
+        }
+        Ok(Some(live.observed_screen))
+    }
+
     async fn observe_device_context(&self, run: &Run) -> Option<ObservedDeviceSnapshot> {
         let devices = self.devices.as_ref()?;
         let device_id = run
@@ -4159,6 +4232,29 @@ impl QueueService {
             .as_deref()
             .or(run.device_id.as_deref())?;
 
+        if is_browser(device_id) {
+            let snap = devices
+                .capture_screen_snapshot(device_id, None)
+                .await
+                .ok()??;
+            let ui_text = snap
+                .elements
+                .iter()
+                .filter_map(|e| e.text.as_deref().or(e.content_desc.as_deref()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (fingerprint, _) = compute_screen_fingerprint(&snap);
+            let screen_id = RecordingService::new(self.db.clone())
+                .list_screens(Some(&snap.package_name))
+                .await
+                .ok()
+                .and_then(|screens| match_screen(&snap, &screens))
+                .map(|m| m.screen.id);
+            return Some(ObservedDeviceSnapshot {
+                sign_in_detected: snap.metadata["gate"] == "waiting_for_sign_in",
+                observed_screen: json!({"package_name":snap.package_name, "screen_id":screen_id,"fingerprint":fingerprint,"ui_text":ui_text,"gate":snap.metadata["gate"]}),
+            });
+        }
         let action_req = DeviceActionRequest {
             action: AdbAction::DumpHierarchy,
             package_name: run.current_app.clone(),
@@ -4234,6 +4330,25 @@ impl QueueService {
         };
 
         for step in steps {
+            if is_browser(device_id) {
+                let package = run
+                    .current_app
+                    .as_deref()
+                    .ok_or_else(|| "Missing browser origin".to_owned())?;
+                let (action, params) = if step.action_type == "launch_app" {
+                    ("navigate", json!({"url": package}))
+                } else {
+                    (
+                        step.action_type.as_str(),
+                        json!({"expected_origin":package}),
+                    )
+                };
+                devices
+                    .browser_action(device_id, action, &step.selector, &params)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
             if let Some(action) = restore_step_to_adb_action(step, run.current_app.as_deref()) {
                 let req = DeviceActionRequest {
                     action,

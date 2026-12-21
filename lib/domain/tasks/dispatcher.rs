@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::core::logs;
 use crate::dal::local::adb::AdbAction;
+use crate::dal::local::browser::BrowserError;
 use crate::domain::models::device::{AllocationMode, IdentityStatus};
 use crate::domain::models::flow::{
     ActionOutcomeKind, FlowStep, ScreenElement, ScreenObservation, ScreenSnapshot,
@@ -22,6 +23,8 @@ use crate::domain::models::queue::{
     RecordStepIntentRequest, RecordStepOutcomeRequest, Run, RunStatus, StepOutcomeKind,
 };
 use crate::domain::services::devices::{DeviceService, DeviceServiceError};
+use crate::domain::services::devices::{browser_flow_params, is_browser};
+use crate::domain::services::devices::{browser_origin, browser_replay_allowed};
 use crate::domain::services::flows::FlowService;
 use crate::domain::services::queue::{
     QueueError, QueueService, extract_xml_package_name, hierarchy_looks_like_sign_in,
@@ -221,6 +224,29 @@ impl QueueDispatcher {
         };
 
         let mut step_order = run.current_step_order.map(|n| n + 1).unwrap_or(1);
+        // A browser gate can appear before dispatch or after the click was sent.
+        // Only retry an action that the browser explicitly blocked before dispatch.
+        if is_browser(&device.device_id)
+            && run.current_step_order.is_some()
+            && let Some(previous) = self.queue.get_run_steps(&run.id).await?.last()
+            && let Some(sent) = previous
+                .observed_screen
+                .as_ref()
+                .and_then(|s| s["metadata"]["browser_action_sent"].as_bool())
+        {
+            if !sent {
+                step_order = previous.step_order;
+            } else if self
+                .executor
+                .describe_step(&run, step_order)
+                .await
+                .is_none()
+            {
+                return Ok(DispatchTickResult::Completed(
+                    self.queue.complete_run(&run.id, None).await?,
+                ));
+            }
+        }
         let mut flow_step_id: Option<String> = None;
         let mut step_name = format!("step_{step_order}");
         let mut intent = json!({
@@ -681,9 +707,29 @@ fn step_to_adb_action(
         "type_text" => Some(AdbAction::TypeText {
             text: str_param("text").unwrap_or_default(),
         }),
+        "clear_text" => Some(AdbAction::ClearText),
         "keyevent" => Some(AdbAction::Keyevent {
             keycode: str_param("keycode").unwrap_or_else(|| "KEYCODE_ENTER".to_owned()),
         }),
+        "keycombination" => {
+            let keycodes = params
+                .get("keycodes")
+                .or_else(|| selector.get("keycodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .or_else(|| item.as_i64().map(|n| n.to_string()))
+                        })
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            Some(AdbAction::Keycombination { keycodes })
+        }
         "back" => Some(AdbAction::Back),
         "home" => Some(AdbAction::Home),
         "recents" => Some(AdbAction::Recents),
@@ -696,6 +742,14 @@ fn step_to_adb_action(
         }),
         "list_apps" => Some(AdbAction::ListApps {
             include_system: params.get("include_system").and_then(|v| v.as_bool()),
+        }),
+        "push_file" => Some(AdbAction::PushFile {
+            local_path: str_param("local_path").unwrap_or_default(),
+            remote_path: str_param("remote_path").unwrap_or_default(),
+            scan_media: params
+                .get("scan_media")
+                .or_else(|| selector.get("scan_media"))
+                .and_then(|v| v.as_bool()),
         }),
         "dump_hierarchy" => Some(AdbAction::DumpHierarchy),
         "screen_capture" => Some(AdbAction::ScreenCapture),
@@ -947,6 +1001,12 @@ impl EngineStepExecutor {
         device_id: &str,
         fallback_package: &str,
     ) -> Result<Option<ScreenSnapshot>, DeviceServiceError> {
+        if is_browser(device_id) {
+            return self
+                .devices
+                .capture_screen_snapshot(device_id, Some(fallback_package))
+                .await;
+        }
         let (_dev, _ep, _tt, out) = self
             .devices
             .execute_raw_adb_action(device_id, &AdbAction::DumpHierarchy)
@@ -970,6 +1030,50 @@ impl EngineStepExecutor {
     }
 }
 
+fn browser_pause(mut screen: ScreenSnapshot, sent: bool, duration_ms: i64) -> StepExecutionOutcome {
+    screen.metadata["browser_action_sent"] = Value::Bool(sent);
+    let observed_screen = serde_json::to_value(&screen).ok();
+    if screen.metadata["gate"] == "waiting_for_sign_in" {
+        return StepExecutionOutcome::SignInRequired {
+            reason: "Complete verification in the browser before resuming.".into(),
+            observed_screen,
+            duration_ms,
+        };
+    }
+    let question = screen.metadata["question"]
+        .as_str()
+        .unwrap_or("Review the page and resolve the prompt in the browser before continuing.")
+        .to_owned();
+    let options = screen.metadata["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(i, label)| DecisionOption {
+            id: format!("option_{}", i + 1),
+            label: label.into(),
+            description: None,
+            action_hint: None,
+            is_dangerous: false,
+        })
+        .collect();
+    StepExecutionOutcome::DecisionRequired {
+        decision: CreateDecisionRequest {
+            decision_type: "browser_prompt".into(),
+            question,
+            options,
+            run_step_id: None,
+            reason: Some("manual_browser_decision".into()),
+            wait_seconds: None,
+            target_context: Some(json!({"app":screen.package_name})),
+            observed_screen: observed_screen.clone(),
+        },
+        observed_screen,
+        duration_ms,
+    }
+}
+
 impl StepExecutor for EngineStepExecutor {
     fn describe_step<'a>(
         &'a self,
@@ -983,7 +1087,16 @@ impl StepExecutor for EngineStepExecutor {
             let item = expanded.get(idx)?;
             let vars = self.collect_vars(run).await;
             let selector = substitute_placeholders(&item.step.selector, &vars);
-            let params = substitute_placeholders(&item.step.params, &vars);
+            let browser = browser_origin(Some(&item.package_name));
+            let params = if browser {
+                Value::Null
+            } else {
+                substitute_placeholders(&item.step.params, &vars)
+            };
+            let repeatable = item.step.repeatable
+                && (!browser
+                    || (!item.step.is_dangerous
+                        && browser_replay_allowed(&item.step.action_type, &selector)));
 
             Some(StepDescriptor {
                 step_name: item.step.name.clone(),
@@ -996,7 +1109,7 @@ impl StepExecutor for EngineStepExecutor {
                     "selector": selector,
                     "params": params,
                 }),
-                repeatable: item.step.repeatable,
+                repeatable,
                 current_app: Some(item.package_name.clone()),
                 current_child_flow_id: if item.is_child_flow {
                     Some(item.owner_flow_id.clone())
@@ -1309,23 +1422,6 @@ impl StepExecutor for EngineStepExecutor {
                 _ => {}
             }
 
-            let Some(adb_action) = step_to_adb_action(
-                &item.step.action_type,
-                &selector,
-                &params,
-                &item.package_name,
-            ) else {
-                return StepExecutionOutcome::Failed {
-                    error_code: "unsupported_step_action".to_owned(),
-                    error_message: format!(
-                        "Unsupported step action_type '{}'.",
-                        item.step.action_type
-                    ),
-                    observed_screen: None,
-                    duration_ms: elapsed_ms(started),
-                };
-            };
-
             let from_snap = match self
                 .capture_screen_snapshot(&request.device_id, &item.package_name)
                 .await
@@ -1341,78 +1437,161 @@ impl StepExecutor for EngineStepExecutor {
                 Err(_) => None,
             };
 
-            let action_res = match self
-                .devices
-                .execute_raw_adb_action(&request.device_id, &adb_action)
-                .await
-            {
-                Ok((_dev, ep, tt, out)) => json!({
-                    "device_id": request.device_id,
-                    "endpoint": ep,
-                    "transport_type": tt,
-                    "output": out,
-                }),
-                Err(DeviceServiceError::External(reason)) if is_transport_disconnect(&reason) => {
-                    return StepExecutionOutcome::Disconnected {
-                        reason,
-                        observed_screen: from_snap
-                            .as_ref()
-                            .and_then(|s| serde_json::to_value(s).ok()),
-                        duration_ms: elapsed_ms(started),
-                    };
-                }
-                Err(err) => {
-                    return StepExecutionOutcome::Failed {
-                        error_code: "adb_command_failed".to_owned(),
-                        error_message: err.to_string(),
-                        observed_screen: from_snap
-                            .as_ref()
-                            .and_then(|s| serde_json::to_value(s).ok()),
-                        duration_ms: elapsed_ms(started),
-                    };
-                }
-            };
-
-            let after_snap = if matches!(adb_action, AdbAction::DumpHierarchy) {
-                action_res
-                    .get("output")
-                    .and_then(|o| o.get("hierarchy_xml"))
-                    .and_then(|v| v.as_str())
-                    .map(|xml| {
-                        let pkg = extract_xml_package_name(xml)
-                            .unwrap_or_else(|| item.package_name.clone());
-                        ScreenSnapshot {
-                            package_name: pkg,
-                            activity_name: None,
-                            title: None,
-                            hierarchy_xml: Some(xml.to_owned()),
-                            elements: parse_elements_from_xml(xml),
-                            app_version: None,
-                            android_version: None,
-                            device_id: Some(request.device_id.clone()),
-                            metadata: json!({ "source": "engine_step_executor" }),
-                        }
-                    })
-            } else {
-                match self
-                    .capture_screen_snapshot(&request.device_id, &item.package_name)
+            let (action_res, after_snap) = if is_browser(&request.device_id) {
+                let browser = match self.devices.browser_for(&request.device_id).await {
+                    Ok(adapter) => adapter,
+                    Err(err) => {
+                        return StepExecutionOutcome::Failed {
+                            error_code: "browser_unavailable".into(),
+                            error_message: err.to_string(),
+                            observed_screen: None,
+                            duration_ms: elapsed_ms(started),
+                        };
+                    }
+                };
+                let browser_params = browser_flow_params(params.clone(), &item.package_name);
+                match browser
+                    .execute(
+                        &request.device_id,
+                        &action_lower,
+                        &selector,
+                        &browser_params,
+                    )
                     .await
                 {
-                    Ok(snap) => snap,
+                    Ok(result) => {
+                        if result.screen.metadata["gate"].is_string() {
+                            return browser_pause(result.screen, true, elapsed_ms(started));
+                        }
+                        (
+                            json!({"device_id":request.device_id, "transport_type":"cdp"}),
+                            Some(result.screen),
+                        )
+                    }
+                    Err(BrowserError::Gate(screen)) => {
+                        return browser_pause(*screen, false, elapsed_ms(started));
+                    }
+                    Err(err) => {
+                        let observed_screen = from_snap
+                            .as_ref()
+                            .and_then(|s| serde_json::to_value(s).ok());
+                        if matches!(
+                            err,
+                            BrowserError::Disconnected
+                                | BrowserError::Timeout
+                                | BrowserError::Protocol(_)
+                        ) {
+                            return StepExecutionOutcome::UnknownOutcome {
+                                error_code: "browser_outcome_unknown".into(),
+                                error_message: err.to_string(),
+                                observed_screen,
+                                duration_ms: elapsed_ms(started),
+                            };
+                        }
+                        return StepExecutionOutcome::Failed {
+                            error_code: "browser_command_failed".into(),
+                            error_message: err.to_string(),
+                            observed_screen,
+                            duration_ms: elapsed_ms(started),
+                        };
+                    }
+                }
+            } else {
+                let Some(adb_action) = step_to_adb_action(
+                    &item.step.action_type,
+                    &selector,
+                    &params,
+                    &item.package_name,
+                ) else {
+                    return StepExecutionOutcome::Failed {
+                        error_code: "unsupported_step_action".to_owned(),
+                        error_message: format!(
+                            "Unsupported step action_type '{}'.",
+                            item.step.action_type
+                        ),
+                        observed_screen: None,
+                        duration_ms: elapsed_ms(started),
+                    };
+                };
+
+                let action_res = match self
+                    .devices
+                    .execute_raw_adb_action(&request.device_id, &adb_action)
+                    .await
+                {
+                    Ok((_dev, ep, tt, out)) => json!({
+                        "device_id": request.device_id,
+                        "endpoint": ep,
+                        "transport_type": tt,
+                        "output": out,
+                    }),
                     Err(DeviceServiceError::External(reason))
                         if is_transport_disconnect(&reason) =>
                     {
                         return StepExecutionOutcome::Disconnected {
                             reason,
-                            observed_screen: None,
+                            observed_screen: from_snap
+                                .as_ref()
+                                .and_then(|s| serde_json::to_value(s).ok()),
                             duration_ms: elapsed_ms(started),
                         };
                     }
-                    Err(_) => None,
-                }
-            };
+                    Err(err) => {
+                        return StepExecutionOutcome::Failed {
+                            error_code: "adb_command_failed".to_owned(),
+                            error_message: err.to_string(),
+                            observed_screen: from_snap
+                                .as_ref()
+                                .and_then(|s| serde_json::to_value(s).ok()),
+                            duration_ms: elapsed_ms(started),
+                        };
+                    }
+                };
 
-            if let Some(ref snap) = after_snap {
+                let after_snap = if matches!(adb_action, AdbAction::DumpHierarchy) {
+                    action_res
+                        .get("output")
+                        .and_then(|o| o.get("hierarchy_xml"))
+                        .and_then(|v| v.as_str())
+                        .map(|xml| {
+                            let pkg = extract_xml_package_name(xml)
+                                .unwrap_or_else(|| item.package_name.clone());
+                            ScreenSnapshot {
+                                package_name: pkg,
+                                activity_name: None,
+                                title: None,
+                                hierarchy_xml: Some(xml.to_owned()),
+                                elements: parse_elements_from_xml(xml),
+                                app_version: None,
+                                android_version: None,
+                                device_id: Some(request.device_id.clone()),
+                                metadata: json!({ "source": "engine_step_executor" }),
+                            }
+                        })
+                } else {
+                    match self
+                        .capture_screen_snapshot(&request.device_id, &item.package_name)
+                        .await
+                    {
+                        Ok(snap) => snap,
+                        Err(DeviceServiceError::External(reason))
+                            if is_transport_disconnect(&reason) =>
+                        {
+                            return StepExecutionOutcome::Disconnected {
+                                reason,
+                                observed_screen: None,
+                                duration_ms: elapsed_ms(started),
+                            };
+                        }
+                        Err(_) => None,
+                    }
+                };
+
+                (action_res, after_snap)
+            };
+            if !is_browser(&request.device_id)
+                && let Some(ref snap) = after_snap
+            {
                 let ui_text = elements_ui_text(&snap.elements);
                 let xml = snap.hierarchy_xml.as_deref().unwrap_or("");
                 if hierarchy_looks_like_sign_in(xml, &ui_text) {
@@ -1467,7 +1646,7 @@ impl StepExecutor for EngineStepExecutor {
                     } else {
                         outcome_kind = ActionOutcomeKind::WrongScreen;
                     }
-                } else {
+                } else if !is_browser(&request.device_id) {
                     outcome_kind = ActionOutcomeKind::ConfirmedArrival;
                 }
             } else if item.step.expected_screen_id.is_some() {
@@ -1495,7 +1674,11 @@ impl StepExecutor for EngineStepExecutor {
                 transition_id: None,
                 action_type: item.step.action_type.clone(),
                 selector: selector.clone(),
-                action_payload: params.clone(),
+                action_payload: if is_browser(&request.device_id) {
+                    json!({})
+                } else {
+                    params.clone()
+                },
                 outcome_kind,
                 duration_ms: elapsed_ms(started),
                 recovery_ms: 0,
@@ -1562,6 +1745,7 @@ pub struct DispatcherTask {
     config: DispatcherConfig,
     active_workers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
     last_discovery: Arc<Mutex<Option<Instant>>>,
+    last_maintenance: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DispatcherTask {
@@ -1574,6 +1758,7 @@ impl DispatcherTask {
             config,
             active_workers: Arc::new(Mutex::new(HashMap::new())),
             last_discovery: Arc::new(Mutex::new(None)),
+            last_maintenance: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1590,6 +1775,7 @@ impl DispatcherTask {
             config,
             active_workers: Arc::new(Mutex::new(HashMap::new())),
             last_discovery: Arc::new(Mutex::new(None)),
+            last_maintenance: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1612,6 +1798,10 @@ impl DispatcherTask {
     }
 
     pub async fn run_once(&self) {
+        let _ = self.run_once_inner().await;
+    }
+
+    async fn run_once_inner(&self) -> bool {
         self.reap_finished_workers();
 
         if self.config.auto_discover {
@@ -1632,41 +1822,30 @@ impl DispatcherTask {
             }
         }
 
-        let now = Utc::now();
-        if let Err(err) = self.dispatcher.release_expired_reservations(now).await {
-            logs::warning(
-                "tasks.dispatcher",
-                &format!("Failed to release expired reservations: {err}"),
-            );
-        }
-        if let Err(err) = self.devices.release_idle_emulators(now).await {
-            logs::warning(
-                "tasks.dispatcher",
-                &format!("Failed to release idle emulators: {err}"),
-            );
+        let maintenance_due = self
+            .last_maintenance
+            .lock()
+            .ok()
+            .is_none_or(|g| g.is_none_or(|t| t.elapsed() >= self.config.discovery_interval));
+        if maintenance_due {
+            let now = Utc::now();
+            if let Err(err) = self.dispatcher.release_expired_reservations(now).await {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to release expired reservations: {err}"),
+                );
+            }
+            if let Err(err) = self.devices.release_idle_emulators(now).await {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to release idle emulators: {err}"),
+                );
+            }
+            if let Ok(mut guard) = self.last_maintenance.lock() {
+                *guard = Some(Instant::now());
+            }
         }
 
-        let policy = match self.devices.get_allocation_policy().await {
-            Ok(p) => p,
-            Err(err) => {
-                logs::warning(
-                    "tasks.dispatcher",
-                    &format!("Failed to load allocation policy: {err}"),
-                );
-                return;
-            }
-        };
-        let capacity = self.devices.host_capacity().await.ok();
-        let devices = match self.devices.list_devices().await {
-            Ok(list) => list,
-            Err(err) => {
-                logs::warning(
-                    "tasks.dispatcher",
-                    &format!("Failed to list devices for dispatch: {err}"),
-                );
-                return;
-            }
-        };
         let queued_runs = self
             .dispatcher
             .queue()
@@ -1679,9 +1858,37 @@ impl DispatcherTask {
             .await
             .unwrap_or_default();
 
+        let has_active_workers = self
+            .active_workers
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+
         if queued_runs.is_empty() {
-            return;
+            return has_active_workers;
         }
+
+        let policy = match self.devices.get_allocation_policy().await {
+            Ok(p) => p,
+            Err(err) => {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to load allocation policy: {err}"),
+                );
+                return true;
+            }
+        };
+        let capacity = self.devices.host_capacity().await.ok();
+        let devices = match self.devices.list_devices().await {
+            Ok(list) => list,
+            Err(err) => {
+                logs::warning(
+                    "tasks.dispatcher",
+                    &format!("Failed to list devices for dispatch: {err}"),
+                );
+                return true;
+            }
+        };
 
         let policy_selected: HashSet<&str> = policy
             .selected_device_ids
@@ -1708,6 +1915,9 @@ impl DispatcherTask {
 
         let mut workers = Vec::new();
         for d in &devices {
+            if d.platform == "browser" && !self.devices.browser_enabled() {
+                continue;
+            }
             if active_ids.contains(&d.id) {
                 continue;
             }
@@ -1751,6 +1961,9 @@ impl DispatcherTask {
         // Auto-start an eligible AVD in automatic mode when queued demand has no eligible worker
         // and host capacity permits another parallel emulator.
         if workers.is_empty()
+            && queued_runs
+                .iter()
+                .any(|run| !browser_origin(run.current_app.as_deref()))
             && active_ids.is_empty()
             && policy.mode == AllocationMode::Automatic
             && (running_emulators as i64) < policy.max_parallel_emulators
@@ -1789,6 +2002,8 @@ impl DispatcherTask {
                 map.insert(dev_id, handle);
             }
         }
+
+        true
     }
 
     pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
@@ -1815,10 +2030,15 @@ impl DispatcherTask {
                     break;
                 }
 
-                self.run_once().await;
+                let active_or_queued = self.run_once_inner().await;
+                let sleep_duration = if active_or_queued {
+                    self.config.poll_interval
+                } else {
+                    self.config.poll_interval.max(Duration::from_secs(1))
+                };
 
                 tokio::select! {
-                    _ = tokio::time::sleep(self.config.poll_interval) => {}
+                    _ = tokio::time::sleep(sleep_duration) => {}
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
                             break;

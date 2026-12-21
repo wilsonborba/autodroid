@@ -86,6 +86,7 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let system = SystemService::new(settings, db.clone(), remote);
     let state = AppState::new(system, hub);
     let devices_for_tasks = state.devices.clone();
+    let devices_for_shutdown = state.devices.clone();
     let queue_events_for_tasks = state.queue_events.clone();
     let router = build_router(state);
 
@@ -174,6 +175,11 @@ pub async fn run_service(service: ServiceKind) -> ExitCode {
     let _ = shutdown_tx.send(true);
     for handle in task_handles {
         let _ = handle.await;
+    }
+
+    if service == ServiceKind::Engine {
+        devices_for_shutdown.shutdown_browsers().await;
+        devices_for_shutdown.shutdown_managed_emulators().await;
     }
 
     db.close().await;

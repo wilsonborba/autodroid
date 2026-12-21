@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<title>Application form</title>
+<body>
+  <label>Full name <input id="name" type="text"></label>
+  <label>Locale <select id="locale">
+    <option value="en">English</option><option value="th">Thai</option>
+  </select></label>
+  <label>Attachment <input id="attachment" type="file"></label>
+  <button id="review">Review selections</button>
+  <output id="summary" style="display:block">Waiting for review</output>
+  <a href="/gate" target="_blank">Open verification</a>
+  <script>
+    let lastInput = null;
+    let lastChange = null;
+    document.querySelector('#name').addEventListener('input', event => lastInput = event.target.value);
+    document.querySelector('#locale').addEventListener('change', event => lastChange = event.target.value);
+    document.querySelector('#review').addEventListener('click', () => {
+      const name = document.querySelector('#name').value;
+      const locale = document.querySelector('#locale').value;
+      const attachment = document.querySelector('#attachment').files[0]?.name;
+      document.querySelector('#summary').textContent = JSON.stringify([name, locale, attachment, name === lastInput, locale === lastChange]);
+    });
+  </script>
+</body>
+</html>

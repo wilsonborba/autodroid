@@ -20,7 +20,10 @@ use crate::domain::models::{
     ScreenSnapshot, SharedStep, SingleActionRequest, SingleRequestExecutionResult,
     UpdateFlowRequest, UpdateSharedStepRequest, WaitScreenOutcome,
 };
-use crate::domain::services::devices::{DeviceService, DeviceServiceError};
+use crate::domain::services::devices::{
+    DeviceService, DeviceServiceError, browser_flow_params, browser_origin, browser_replay_allowed,
+    is_browser,
+};
 use crate::domain::services::planner::{PlannerError, RoutePlanner, WeightedDijkstraPlanner};
 use crate::domain::services::recording::{
     RecordingError, RecordingService, compute_screen_fingerprint, match_screen, redact_json_value,
@@ -45,6 +48,15 @@ pub enum DriverError {
 
     #[error("app switch failed: {0}")]
     AppSwitchFailed(String),
+}
+
+fn browser_gate(device_id: &str, ack: &DriverActionAck) -> Option<String> {
+    if !is_browser(device_id) {
+        return None;
+    }
+    ack.immediate_screen.as_ref()?.metadata["gate"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 pub trait DeviceDriver: Send + Sync {
@@ -167,9 +179,29 @@ fn flow_action_to_adb(
             }
             Ok(AdbAction::TypeText { text })
         }
+        "clear_text" => Ok(AdbAction::ClearText),
         "keyevent" => Ok(AdbAction::Keyevent {
             keycode: str_param("keycode").unwrap_or_else(|| "KEYCODE_ENTER".to_owned()),
         }),
+        "keycombination" => {
+            let keycodes = params
+                .get("keycodes")
+                .or_else(|| selector.get("keycodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .or_else(|| item.as_i64().map(|n| n.to_string()))
+                        })
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+            Ok(AdbAction::Keycombination { keycodes })
+        }
         "back" => Ok(AdbAction::Back),
         "home" => Ok(AdbAction::Home),
         "recents" => Ok(AdbAction::Recents),
@@ -182,6 +214,14 @@ fn flow_action_to_adb(
         }),
         "list_apps" => Ok(AdbAction::ListApps {
             include_system: params.get("include_system").and_then(|v| v.as_bool()),
+        }),
+        "push_file" => Ok(AdbAction::PushFile {
+            local_path: str_param("local_path").unwrap_or_default(),
+            remote_path: str_param("remote_path").unwrap_or_default(),
+            scan_media: params
+                .get("scan_media")
+                .or_else(|| selector.get("scan_media"))
+                .and_then(|v| v.as_bool()),
         }),
         "dump_hierarchy" => Ok(AdbAction::DumpHierarchy),
         "screen_capture" => Ok(AdbAction::ScreenCapture),
@@ -201,6 +241,31 @@ impl DeviceDriver for AdbDeviceDriver {
         params: &'a Value,
     ) -> BoxFuture<'a, Result<DriverActionAck, DriverError>> {
         Box::pin(async move {
+            if is_browser(device_id) {
+                self.devices
+                    .check_browser_takeover(device_id, action_type)
+                    .await
+                    .map_err(map_device_err)?;
+                let started = Instant::now();
+                let (action_type, browser_params) = if action_type == "launch_app" {
+                    ("navigate", json!({"url":package_name}))
+                } else {
+                    (
+                        action_type,
+                        browser_flow_params(params.clone(), package_name),
+                    )
+                };
+                let result = self
+                    .devices
+                    .browser_dispatch(device_id, action_type, selector, &browser_params)
+                    .await
+                    .map_err(map_device_err)?;
+                return Ok(DriverActionAck {
+                    duration_ms: started.elapsed().as_millis().max(1) as i64,
+                    recovery_ms: 0,
+                    immediate_screen: Some(result.screen),
+                });
+            }
             let (device, endpoint, _) = self
                 .devices
                 .resolve_authorized_endpoint(device_id)
@@ -291,6 +356,22 @@ impl DeviceDriver for AdbDeviceDriver {
         package_name: &'a str,
     ) -> BoxFuture<'a, Result<(), DriverError>> {
         Box::pin(async move {
+            if is_browser(device_id) {
+                self.devices
+                    .check_browser_takeover(device_id, "navigate")
+                    .await
+                    .map_err(map_device_err)?;
+                self.devices
+                    .browser_action(
+                        device_id,
+                        "navigate",
+                        &Value::Null,
+                        &json!({"url":package_name}),
+                    )
+                    .await
+                    .map_err(map_device_err)?;
+                return Ok(());
+            }
             let (_device, endpoint, _) = self
                 .devices
                 .resolve_authorized_endpoint(device_id)
@@ -1604,10 +1685,17 @@ impl FlowService {
     }
 
     pub async fn plan_route(&self, req: &RoutePlanRequest) -> Result<RoutePlanResult, FlowError> {
-        let transitions = self
+        let mut transitions = self
             .recording
             .list_transitions(Some(&req.package_name), None)
             .await?;
+        if browser_origin(Some(&req.package_name)) {
+            transitions.retain(|t| {
+                t.repeatable
+                    && !t.is_dangerous
+                    && browser_replay_allowed(&t.action_type, &t.selector)
+            });
+        }
         let observations = self
             .recording
             .list_observations(Some(&req.package_name), None, 500)
@@ -1819,6 +1907,15 @@ impl FlowService {
                 req.recovery_ms,
                 Some(err.to_string()),
             ),
+            Ok(ack) if browser_gate(device_id, &ack).is_some() => (
+                ActionOutcomeKind::Unknown,
+                ack.immediate_screen.clone(),
+                None,
+                ack.duration_ms,
+                0,
+                0,
+                browser_gate(device_id, &ack),
+            ),
             Ok(ack) => {
                 let observed_snap = req.observed_screen.clone().or(ack.immediate_screen);
                 if let Some(ref exp_screen) = expected_screen {
@@ -1957,7 +2054,11 @@ impl FlowService {
                 transition_id: None,
                 action_type: req.action_type.clone(),
                 selector: req.selector.clone(),
-                action_payload: req.params.clone(),
+                action_payload: if is_browser(device_id) {
+                    json!({})
+                } else {
+                    req.params.clone()
+                },
                 outcome_kind,
                 duration_ms,
                 recovery_ms,
@@ -1987,7 +2088,13 @@ impl FlowService {
             duration_ms,
             wait_elapsed_ms,
             observation_id: Some(obs_res.observation.id.clone()),
-            error_code: err_msg.as_ref().map(|_| outcome_kind.as_str().to_owned()),
+            error_code: err_msg.as_ref().map(|message| {
+                if is_browser(device_id) && message.starts_with("waiting_for_") {
+                    message.clone()
+                } else {
+                    outcome_kind.as_str().to_owned()
+                }
+            }),
             error_message: err_msg,
         };
 
@@ -2084,7 +2191,12 @@ impl FlowService {
             }
 
             for (owner_flow_id, pkg, step) in expanded_steps {
-                if current_app_package.as_deref() != Some(pkg.as_str())
+                // An external redirect may be the intended destination of this step.
+                // The browser verifies its expected origin under the action lock.
+                if !(is_browser(&req.device_id)
+                    && (step.action_type == "navigate"
+                        || step.params.get("expected_origin").is_some()))
+                    && current_app_package.as_deref() != Some(pkg.as_str())
                     && let Err(fail) = self
                         .verify_or_switch_app(
                             driver,
@@ -2157,6 +2269,15 @@ impl FlowService {
                         0_i64,
                         Some("driver_command_failed".to_owned()),
                         Some(err.to_string()),
+                    ),
+                    Ok(ack) if browser_gate(&req.device_id, &ack).is_some() => (
+                        ActionOutcomeKind::Unknown,
+                        ack.immediate_screen.clone(),
+                        ack.duration_ms,
+                        0,
+                        0,
+                        browser_gate(&req.device_id, &ack),
+                        Some("Manual intervention required in the browser.".to_owned()),
                     ),
                     Ok(ack) => {
                         if let Some(ref exp_screen) = expected_screen {
@@ -2265,7 +2386,11 @@ impl FlowService {
                             transition_id: None,
                             action_type: step.action_type.clone(),
                             selector: resolved_selector,
-                            action_payload: resolved_params,
+                            action_payload: if is_browser(&req.device_id) {
+                                json!({})
+                            } else {
+                                resolved_params
+                            },
                             outcome_kind,
                             duration_ms,
                             recovery_ms,
@@ -2317,8 +2442,12 @@ impl FlowService {
                 .await?;
 
                 if step_failed {
+                    let gate = outcome
+                        .error_code
+                        .as_deref()
+                        .is_some_and(|code| code.starts_with("waiting_for_"));
                     failed_step = Some(outcome);
-                    if req.stop_on_failure {
+                    if req.stop_on_failure || gate {
                         break 'outer;
                     }
                 } else {
@@ -2513,6 +2642,15 @@ impl FlowService {
                         Some("driver_command_failed".to_owned()),
                         Some(err.to_string()),
                     ),
+                    Ok(ack) if browser_gate(&req.device_id, &ack).is_some() => (
+                        ActionOutcomeKind::Unknown,
+                        ack.immediate_screen.clone(),
+                        ack.duration_ms,
+                        0,
+                        0,
+                        browser_gate(&req.device_id, &ack),
+                        Some("Manual intervention required in the browser.".to_owned()),
+                    ),
                     Ok(ack) => {
                         if let Some(ref exp_screen) = expected_screen {
                             if let Some(ref snap) = ack.immediate_screen {
@@ -2690,7 +2828,12 @@ impl FlowService {
                     }
                 }
 
-                if attempt < max_attempts {
+                if attempt < max_attempts
+                    && !outcome
+                        .error_code
+                        .as_deref()
+                        .is_some_and(|code| code.starts_with("waiting_for_"))
+                {
                     continue;
                 }
 
