@@ -253,6 +253,14 @@ pub struct ConfirmIdentityRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceActionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redact_input: bool,
     pub action: AdbAction,
     #[serde(default)]
     pub package_name: Option<String>,
@@ -270,6 +278,10 @@ pub struct DeviceActionRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceActionResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
     pub device_id: String,
     pub endpoint: String,
     pub transport_type: String,
@@ -314,6 +326,14 @@ pub struct RegisterBrowserRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct BrowserActionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redact_input: bool,
     pub action_type: String,
     #[serde(default)]
     pub selector: Value,

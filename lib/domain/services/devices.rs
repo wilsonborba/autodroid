@@ -1,3 +1,8 @@
+mod action_trace;
+
+use crate::domain::models::device::BrowserActionRequest;
+use crate::domain::models::queue::ExternalStepIntent;
+use action_trace::ActionTrace;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -76,6 +81,12 @@ impl From<EmulatorError> for DeviceServiceError {
             other => Self::External(other.to_string()),
         }
     }
+}
+
+pub struct DirectBrowserResult {
+    pub result: BrowserResult,
+    pub step_id: Option<String>,
+    pub observation_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -296,61 +307,108 @@ impl DeviceService {
     pub async fn execute_browser_action(
         &self,
         id: &str,
-        request: &crate::domain::models::device::BrowserActionRequest,
+        request: &BrowserActionRequest,
         user: Option<&str>,
+    ) -> Result<DirectBrowserResult, DeviceServiceError> {
+        let run = request.run_id.as_deref();
+        let action_type = match request.action_type.as_str() {
+            known @ ("dump_dom" | "screen_capture" | "navigate" | "upload_file"
+            | "wait_for_selector" | "click_selector" | "click_text" | "fill_text"
+            | "select_option") => known,
+            _ => "unknown",
+        };
+        let mut trace = ActionTrace::begin(
+            self,
+            run,
+            user,
+            action_trace::protected_browser(request),
+            ExternalStepIntent {
+                device_id: id,
+                action_type,
+                platform: "browser_cdp",
+                transport_type: "cdp",
+                step_name: request.step_name.as_deref(),
+                package_name: None,
+                snapshot_mode: "skipped",
+                metadata: request.metadata.as_ref(),
+                redact_input: request.redact_input,
+            },
+        )
+        .await?;
+        let result = self
+            .browser_with_trace(id, request, action_type, user, &mut trace)
+            .await;
+        let response = result.map(|result| DirectBrowserResult {
+            result,
+            step_id: trace.step_id.clone(),
+            observation_id: trace.outcome.observation_id.clone(),
+        });
+        trace.finish(self, run, user, response).await
+    }
+
+    async fn browser_with_trace(
+        &self,
+        id: &str,
+        request: &BrowserActionRequest,
+        action_type: &str,
+        user: Option<&str>,
+        trace: &mut ActionTrace,
     ) -> Result<BrowserResult, DeviceServiceError> {
         let started = Instant::now();
         self.check_browser_takeover(id, &request.action_type)
             .await?;
         let browser = self.browser_for(id).await?;
-        let from_screen = Some(
-            browser
-                .snapshot(id)
-                .await
-                .map_err(|e| DeviceServiceError::External(e.to_string()))?,
-        );
-        let result = self
+        let before = browser
+            .snapshot(id)
+            .await
+            .map_err(|e| DeviceServiceError::External(e.to_string()))?;
+        trace.snapshot("full");
+        let dispatched = self
             .browser_dispatch(id, &request.action_type, &request.selector, &request.params)
-            .await?;
-        if result.screen.metadata["browser_action_sent"] == false {
-            return Ok(result);
+            .await;
+        let after = dispatched.as_ref().ok().map(|r| &r.screen);
+        let sent = after.is_some_and(|s| s.metadata["browser_action_sent"] == true);
+        if !sent && request.run_id.is_none() {
+            return dispatched;
         }
+        if let Some(gate) = after.and_then(|s| s.metadata["gate"].as_str()) {
+            trace.outcome.status = Some("paused".into());
+            trace.outcome.error_code = Some(gate.into());
+            trace.outcome.error_message = Some("Manual browser intervention required.".into());
+        }
+        let package_name = after.unwrap_or(&before).package_name.clone();
         let observation = ScreenObservation {
             id: None,
             user_uuid_id: user.map(str::to_owned),
-            run_id: None,
+            run_id: request.run_id.clone(),
             device_id: Some(id.to_owned()),
-            package_name: result.screen.package_name.clone(),
+            package_name,
             app_version: None,
             android_version: None,
-            from_screen,
+            from_screen: Some(before),
             from_screen_id: None,
-            to_screen: Some(result.screen.clone()),
+            to_screen: after.cloned(),
             to_screen_id: None,
             expected_screen_id: None,
             transition_id: None,
-            action_type: request.action_type.clone(),
+            action_type: action_type.to_owned(),
             selector: request.selector.clone(),
             action_payload: json!({}),
-            outcome_kind: ActionOutcomeKind::CommandSent,
+            outcome_kind: if sent {
+                ActionOutcomeKind::CommandSent
+            } else {
+                ActionOutcomeKind::Unknown
+            },
             duration_ms: started.elapsed().as_millis() as i64,
             recovery_ms: 0,
-            repeatable: browser_replay_allowed(&request.action_type, &request.selector),
+            repeatable: sent && browser_replay_allowed(&request.action_type, &request.selector),
             is_dangerous: false,
             is_relaunch: false,
             context: json!({"source":"browser"}),
             observed_at: Some(Utc::now()),
         };
-        if let Err(err) = RecordingService::with_redactor(self.db.clone(), self.redactor.clone())
-            .record_observation(&observation)
-            .await
-        {
-            logs::warning(
-                "devices.recording",
-                &format!("Browser observation could not be recorded: {err}"),
-            );
-        }
-        Ok(result)
+        trace.record(self, observation).await;
+        dispatched
     }
 
     pub fn new(db: DbPool) -> Self {
@@ -878,9 +936,47 @@ impl DeviceService {
         req: &DeviceActionRequest,
         user_uuid_id: Option<&str>,
     ) -> Result<DeviceActionResult, DeviceServiceError> {
-        let (device, endpoint, transport_type) =
-            self.resolve_authorized_endpoint(device_id).await?;
+        let endpoint = self.resolve_authorized_endpoint(device_id).await;
+        let run = req.run_id.as_deref();
+        let transport = endpoint
+            .as_ref()
+            .map(|(_, _, transport)| transport.as_str())
+            .unwrap_or("unavailable");
+        let mut trace = ActionTrace::begin(
+            self,
+            run,
+            user_uuid_id,
+            action_trace::protected_android(req),
+            ExternalStepIntent {
+                device_id,
+                action_type: req.action.action_name(),
+                platform: "android",
+                transport_type: transport,
+                step_name: req.step_name.as_deref(),
+                package_name: action_package_hint(req),
+                snapshot_mode: "skipped",
+                metadata: req.metadata.as_ref(),
+                redact_input: req.redact_input,
+            },
+        )
+        .await?;
+        let result = match endpoint {
+            Ok(target) => {
+                self.android_with_trace(target, req, user_uuid_id, &mut trace)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        trace.finish(self, run, user_uuid_id, result).await
+    }
 
+    async fn android_with_trace(
+        &self,
+        (device, endpoint, transport_type): (Device, String, String),
+        req: &DeviceActionRequest,
+        user_uuid_id: Option<&str>,
+        trace: &mut ActionTrace,
+    ) -> Result<DeviceActionResult, DeviceServiceError> {
         let interactive = is_interactive_action(&req.action);
         let fallback_pkg = action_package_hint(req);
 
@@ -893,10 +989,16 @@ impl DeviceService {
             };
 
         let started = Instant::now();
-        let output = self.adb.execute_action(&endpoint, &req.action).await?;
+        let output = self.adb.execute_action(&endpoint, &req.action).await;
+        if let Err(err) = &output
+            && req.run_id.is_none()
+        {
+            return Err(err.clone().into());
+        }
         let duration_ms = started.elapsed().as_millis() as i64;
 
-        let (fg_after, captured_after) = if interactive && req.to_screen.is_none() {
+        let (fg_after, captured_after) = if output.is_ok() && interactive && req.to_screen.is_none()
+        {
             self.capture_endpoint_snapshot(&endpoint, &device, fallback_pkg)
                 .await
         } else {
@@ -907,7 +1009,8 @@ impl DeviceService {
             .record_on_demand_observation(
                 &device,
                 req,
-                &output,
+                output.as_ref().ok(),
+                trace,
                 duration_ms,
                 user_uuid_id,
                 fg_before,
@@ -918,10 +1021,12 @@ impl DeviceService {
             .await;
 
         Ok(DeviceActionResult {
+            step_id: trace.step_id.clone(),
+            run_id: req.run_id.clone(),
             device_id: device.id,
             endpoint,
             transport_type,
-            output,
+            output: output?,
             observation_id,
         })
     }
@@ -931,7 +1036,8 @@ impl DeviceService {
         &self,
         device: &Device,
         req: &DeviceActionRequest,
-        output: &crate::dal::local::adb::AdbActionOutput,
+        output: Option<&crate::dal::local::adb::AdbActionOutput>,
+        trace: &mut ActionTrace,
         duration_ms: i64,
         user_uuid_id: Option<&str>,
         fg_before: Option<(String, Option<String>)>,
@@ -965,22 +1071,41 @@ impl DeviceService {
         } else if let Some(snap) = captured_after {
             Some(snap)
         } else {
-            output.hierarchy_xml.as_ref().map(|xml| ScreenSnapshot {
-                package_name: package_name.clone(),
-                activity_name: fg_after.as_ref().and_then(|(_, a)| a.clone()),
-                title: None,
-                hierarchy_xml: Some(xml.clone()),
-                elements: parse_elements_from_xml(xml),
-                app_version: None,
-                android_version: device.android_version.clone(),
-                device_id: Some(device.id.clone()),
-                metadata: json!({ "source": "on_demand_action" }),
-            })
+            output
+                .and_then(|o| o.hierarchy_xml.as_ref())
+                .map(|xml| ScreenSnapshot {
+                    package_name: package_name.clone(),
+                    activity_name: fg_after.as_ref().and_then(|(_, a)| a.clone()),
+                    title: None,
+                    hierarchy_xml: Some(xml.clone()),
+                    elements: parse_elements_from_xml(xml),
+                    app_version: None,
+                    android_version: device.android_version.clone(),
+                    device_id: Some(device.id.clone()),
+                    metadata: json!({ "source": "on_demand_action" }),
+                })
         };
 
         let recording = RecordingService::with_redactor(self.db.clone(), self.redactor.clone());
 
-        let (outcome_kind, expected_screen_id) = if !output.success {
+        trace.snapshot(
+            if req.from_screen.is_some()
+                || req.from_screen_id.is_some()
+                || req.to_screen.is_some()
+                || req.to_screen_id.is_some()
+            {
+                "caller_supplied"
+            } else if from_screen.is_some()
+                || to_screen.is_some()
+                || output.is_some_and(|o| o.screenshot_base64.is_some())
+            {
+                "full"
+            } else {
+                "skipped"
+            },
+        );
+        let success = output.is_some_and(|o| o.success);
+        let (outcome_kind, expected_screen_id) = if !success {
             (ActionOutcomeKind::Unknown, req.to_screen_id.clone())
         } else if let Some(exp_id) = req.to_screen_id.as_deref() {
             if let Some(ref obs_snap) = to_screen {
@@ -1001,18 +1126,27 @@ impl DeviceService {
             (ActionOutcomeKind::CommandSent, None)
         };
 
+        if !success {
+            trace.fail("adapter_error", "Device adapter command failed.");
+        } else if outcome_kind == ActionOutcomeKind::WrongScreen {
+            trace.fail("wrong_screen", "The expected screen was not reached.");
+        }
+        let action_payload = if req.redact_input {
+            json!({})
+        } else {
+            serde_json::to_value(&req.action).unwrap_or_else(|_| json!({}))
+        };
         let selector = req
             .selector
             .clone()
-            .unwrap_or_else(|| serde_json::to_value(&req.action).unwrap_or_else(|_| json!({})));
-        let action_payload = serde_json::to_value(&req.action).unwrap_or_else(|_| json!({}));
+            .unwrap_or_else(|| action_payload.clone());
 
         let obs = ScreenObservation {
             id: None,
             user_uuid_id: user_uuid_id
                 .map(ToOwned::to_owned)
                 .or_else(|| device.user_uuid_id.clone()),
-            run_id: None,
+            run_id: req.run_id.clone(),
             device_id: Some(device.id.clone()),
             package_name,
             app_version: None,
@@ -1035,29 +1169,17 @@ impl DeviceService {
             outcome_kind,
             duration_ms,
             recovery_ms: 0,
-            repeatable: true,
+            repeatable: success || req.run_id.is_none(),
             is_dangerous: false,
             is_relaunch: matches!(req.action, AdbAction::LaunchApp { .. }),
             context: json!({
                 "source": "on_demand_action",
-                "success": output.success,
+                "success": success,
             }),
             observed_at: Some(Utc::now()),
         };
 
-        match recording.record_observation(&obs).await {
-            Ok(recorded) => Some(recorded.observation.id),
-            Err(err) => {
-                logs::warning(
-                    "devices.recording",
-                    &format!(
-                        "Failed to record on-demand action observation for device '{}': {err}",
-                        device.id
-                    ),
-                );
-                None
-            }
-        }
+        trace.record(self, obs).await
     }
 
     pub async fn device_associations(

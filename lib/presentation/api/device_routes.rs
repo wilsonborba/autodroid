@@ -1,8 +1,11 @@
-use axum::extract::{Path, State};
+use axum::Extension;
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 
 use crate::core::response::{ApiError, ApiResponse};
 use crate::dal::local::adb::{AdbConnectResult, WifiConnectRequest, WifiPairRequest};
@@ -10,10 +13,9 @@ use crate::dal::local::emulator::{EmulatorStartResult, EmulatorStopResult, HostC
 use crate::dal::local::ios::IosAdapterStatus;
 use crate::domain::models::device::{
     AllocationPolicy, BrowserActionRequest, ConfirmIdentityRequest, CreateDeviceGroupRequest,
-    Device, DeviceActionRequest, DeviceActionResult, DeviceAssociations, DeviceGroup,
-    DeviceGroupDetail, DiscoverDevicesResult, EmulatorListResult, PairWifiResponse,
-    RegisterBrowserRequest, UpdateAllocationPolicyRequest, UpdateDeviceGroupRequest,
-    UpdateDeviceRequest,
+    Device, DeviceActionRequest, DeviceAssociations, DeviceGroup, DeviceGroupDetail,
+    DiscoverDevicesResult, EmulatorListResult, PairWifiResponse, RegisterBrowserRequest,
+    UpdateAllocationPolicyRequest, UpdateDeviceGroupRequest, UpdateDeviceRequest,
 };
 use crate::domain::services::devices::DeviceServiceError;
 use crate::presentation::api::AppState;
@@ -48,11 +50,12 @@ async fn browser_action(
     Path(id): Path<String>,
     Json(req): Json<BrowserActionRequest>,
 ) -> Result<ApiResponse<Value>, ApiError> {
-    let result = state
+    let direct = state
         .devices
         .execute_browser_action(&id, &req, extract_user_uuid(&headers))
         .await
         .map_err(map_error)?;
+    let result = direct.result;
     let gate = &result.screen.metadata["gate"];
     let (code, message) = match gate.as_str() {
         Some("waiting_for_sign_in") => (
@@ -65,11 +68,13 @@ async fn browser_action(
         ),
         _ => ("browser_action_executed", "Browser action completed."),
     };
-    Ok(ApiResponse::ok(
-        code,
-        message,
-        json!({"gate":gate,"screen":result.screen,"png_base64":result.png_base64}),
-    ))
+    let mut data = json!({"gate":gate,"screen":result.screen,"png_base64":result.png_base64});
+    if let Some(step) = direct.step_id {
+        data["run_id"] = json!(req.run_id);
+        data["step_id"] = json!(step);
+        data["observation_id"] = json!(direct.observation_id);
+    }
+    Ok(ApiResponse::ok(code, message, data))
 }
 
 async fn stop_browser(
@@ -267,23 +272,47 @@ async fn confirm_identity_handler(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum DirectAction {
+    Android(Box<DeviceActionRequest>),
+    Browser(BrowserActionRequest),
+}
+
 async fn device_action_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(device_id): Path<String>,
-    Json(req): Json<DeviceActionRequest>,
-) -> Result<ApiResponse<DeviceActionResult>, ApiError> {
+    Json(action): Json<DirectAction>,
+) -> Result<Response, ApiError> {
+    let req = match action {
+        DirectAction::Browser(req) => {
+            if !state.system.settings().browser.enabled {
+                return Err(ApiError::not_found(
+                    "resource_not_found",
+                    "Browser support is disabled.",
+                ));
+            }
+            return browser_action(State(state), headers, Path(device_id), Json(req))
+                .await
+                .map(IntoResponse::into_response);
+        }
+        DirectAction::Android(req) => req,
+    };
+    if req.run_id.is_some() && !state.system.settings().browser.enabled {
+        super::authorize_local_engine(&state, &headers, peer.as_ref().map(|ext| &ext.0), true)?;
+    }
     let user_uuid = extract_user_uuid(&headers);
     let result = state
         .devices
         .execute_device_action_with_user(&device_id, &req, user_uuid)
         .await
         .map_err(map_error)?;
-    Ok(ApiResponse::ok(
-        "device_action_executed",
-        "Device action executed.",
-        result,
-    ))
+    Ok(
+        ApiResponse::ok("device_action_executed", "Device action executed.", result)
+            .into_response(),
+    )
 }
 
 async fn device_associations_handler(
