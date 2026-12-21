@@ -52,7 +52,10 @@ on loopback can connect directly. Remote clients must supply the configured
    `{"action_type":"navigate","params":{"url":"https://example.org/form"}}`, then
    `{"action_type":"fill_text","selector":{"css":"#name"},"params":{"text":"A. García"}}`.
    Browser flows use the website origin, including the scheme and any nondefault port, as
-   `package_name`. A redirect or a newly opened application tab can have a different origin.
+   `package_name`. If a form redirects or opens a new tab on another site, inspect the returned
+   origin. Declare that origin in `params.expected_origin` on subsequent saved steps that act
+   there. For a click that only navigates, set `selector.replay_safe=true` if the route planner
+   may replay it. Leave that flag unset for submissions and other side effects.
 3. Complete login and verification yourself in the visible window. When a queued run pauses,
    use the existing explicit resume operation after completing the requested step.
 4. Stop the managed browser with `POST /devices/{device_id}/stop-browser`. The profile stays
